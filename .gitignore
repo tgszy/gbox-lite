@@ -16,3 +16,5 @@ Thumbs.db
 .vscode/
 *.swp
 *~
+# 本地备份
+.bak/
