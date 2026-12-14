@@ -33,6 +33,9 @@ OUT="dist/gbox-lite-${VERSION}.tar.gz"
 tar czf "$OUT" \
     --exclude='dist' \
     --exclude='*.log' \
+    --exclude='.bak' \
+    --exclude='.git' \
+    --exclude='.gitignore' \
     -C .. "$(basename "$PWD")"
 echo "  已生成 $OUT（$(du -h "$OUT" | cut -f1)）"
 echo

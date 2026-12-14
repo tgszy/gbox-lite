@@ -121,13 +121,33 @@ cleanup() {
 # 注册退出清理
 trap cleanup EXIT INT TERM
 
-# 脚本分发源：优先 XY_INSTALL_BASE，其次 GitHub(raw)，再走两个加速站
-_raw_base="https://raw.githubusercontent.com/${GH_OWNER}/${GH_REPO}/${GH_BRANCH}/scripts"
-BASE_URLS=(
-    "${XY_INSTALL_BASE:-$_raw_base}"
+# 脚本分发源：直连 + 两个加速站，实际顺序由下面的网络探测决定
+_repo_raw="https://raw.githubusercontent.com/${GH_OWNER}/${GH_REPO}/${GH_BRANCH}"
+_raw_base="${_repo_raw}/scripts"
+_gh_probe="${_raw_base}/xy_ailg.sh"    # 直接拿真正要下载的脚本试，判得更准
+_ACCEL_URLS=(
     "https://ghfast.top/${_raw_base}"
     "https://github.tbedu.top/${_raw_base}"
 )
+BASE_URLS=()          # 由 pick_source 按实测结果填充
+
+# 探测直连是否"真的能用"：15 秒内必须把脚本拉下来（>100KB）才算通
+# 只看状态码不够 —— 国内常见 200 但速度只有几 KB/s，拉 147KB 会超时失败
+# 301/302 不算通：常是被劫持或运营商插页
+probe_http() {
+    local url="$1" try=1 out code size
+    while [ $try -le 3 ]; do
+        out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
+            --connect-timeout 8 --max-time 15 "$url" 2>/dev/null)
+        code="${out%%|*}"
+        size="${out##*|}"
+        if [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 100000 ] 2>/dev/null; then
+            return 0
+        fi
+        try=$((try + 1))
+    done
+    return 1
+}
 
 SCRIPT_FILES=(
     "xy_ailg.sh"
@@ -140,19 +160,29 @@ utils_success=0
 download_success=0
 sync_success=0
 
+PREFERRED_BASE=""   # 记住上次成功的源，后续文件优先命中，避免重复试死源
+
 download_file() {
     local file=$1
     local success=1
-    
-    for base_url in "${BASE_URLS[@]}"; do
+
+    # 上次成功的源排最前，其余按 BASE_URLS 原顺序
+    local urls=()
+    [ -n "$PREFERRED_BASE" ] && urls+=("$PREFERRED_BASE")
+    local b
+    for b in "${BASE_URLS[@]}"; do
+        [ "$b" = "$PREFERRED_BASE" ] || urls+=("$b")
+    done
+
+    for base_url in "${urls[@]}"; do
         local url="${base_url}/${file}"
         if command -v curl >/dev/null 2>&1; then
-            download_cmd="curl -sL --connect-timeout 15 --max-time 300 --speed-time 60 --speed-limit 1024 $url -o ${GBOX_TMP}/${file}"
+            download_cmd="curl -sL --connect-timeout 15 --max-time 120 --speed-time 20 --speed-limit 5120 $url -o ${GBOX_TMP}/${file}"
         else
             download_cmd="wget -qO ${GBOX_TMP}/${file} --timeout=20 --tries=1 $url"
         fi
 
-        INFO "正在下载 ${file}（最多等 300 秒）..."
+        INFO "正在下载 ${file}（最多等 120 秒，低于 5KB/s 自动换源）..."
         if eval "$download_cmd"; then
             if [ -s "${GBOX_TMP}/${file}" ]; then
                 # 移除UTF-8 BOM
@@ -161,18 +191,21 @@ download_file() {
                     "xy_ailg.sh")
                         if grep -q "fuck_docker" "${GBOX_TMP}/${file}"; then
                             success=0
+                            PREFERRED_BASE="$base_url"
                             break
                         fi
                         ;;
                     "xy_utils.sh")
                         if grep -q "setup_colors" "${GBOX_TMP}/${file}"; then
                             success=0
+                            PREFERRED_BASE="$base_url"
                             break
                         fi
                         ;;
                     "xy_sync.sh")
                         if grep -q "xy_emby_sync" "${GBOX_TMP}/${file}"; then
                             success=0
+                            PREFERRED_BASE="$base_url"
                             break
                         fi
                         ;;
@@ -204,6 +237,48 @@ if [ $LOCAL_MODE -eq 1 ]; then
     chmod +x "${SELF_DIR}/scripts/"*.sh 2>/dev/null
     exec bash "${SELF_DIR}/scripts/xy_ailg.sh" "$@"
 fi
+
+# ——— 决定脚本下载源顺序 ———
+# 先实测 GitHub 直连；能通就直接用，不通再询问是否走加速站
+pick_source() {
+    # 用户手动指定，完全尊重，不探测
+    if [ -n "${XY_INSTALL_BASE:-}" ]; then
+        BASE_URLS=("${XY_INSTALL_BASE}" "${_ACCEL_URLS[@]}" "${_raw_base}")
+        INFO "使用指定的下载源：${XY_INSTALL_BASE}"
+        export GBOX_GH_DIRECT=0
+        return
+    fi
+
+    INFO "正在检测 GitHub 直连（实测下载脚本，最多约 45 秒）……"
+    if probe_http "$_gh_probe"; then
+        INFO "GitHub 直连可用，跳过加速站"
+        BASE_URLS=("${_raw_base}" "${_ACCEL_URLS[@]}")
+        export GBOX_GH_DIRECT=1
+        return
+    fi
+
+    WARN "GitHub 直连不可用"
+    local ans=""
+    if [ -t 0 ]; then
+        read -erp "$(printf '%b' "${Green}是否启用 GitHub 加速站下载脚本？[Y/n]${Font} ")" ans
+        echo ""
+    else
+        # 非交互时也接受输入，3 秒内无输入则默认启用加速
+        read -t 3 ans 2>/dev/null || true
+    fi
+    [ -z "$ans" ] && ans="Y"
+
+    if [[ "$ans" == [Nn] ]]; then
+        WARN "按直连优先尝试；失败会自动回退到加速站"
+        BASE_URLS=("${_raw_base}" "${_ACCEL_URLS[@]}")
+    else
+        INFO "已启用 GitHub 加速站"
+        BASE_URLS=("${_ACCEL_URLS[@]}" "${_raw_base}")
+    fi
+    export GBOX_GH_DIRECT=0
+}
+
+pick_source
 
 # 下载所有脚本
 INFO "正在初始化，请稍后..."

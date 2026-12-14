@@ -2423,20 +2423,86 @@ fuck_docker() {
     clear
     echo -e "\n"
     echo -e "———————————————————————————————————— \033[1;33mA  I  老  G\033[0m —————————————————————————————————"
-    echo -e "\033[1;37m1、本脚本首次运行会自动检测docker站点的连接性，并自动为您筛选连接性最好的docker镜像代理！\033[0m"
-    echo -e "\033[1;37m2、代理配置文件docker_mirrors.txt默认存放在G-Box的配置目录，如未自动找到请根据提示完成填写！\033[0m"
-    echo -e "\033[1;37m3、如果您找到更好的镜像代理，可手动添加到docker_mirrors.txt中，一行一个，越靠前优化级越高！\033[0m"
-    echo -e "\033[1;37m4、如果所有镜像代理测试失败，请勿继续安装并检查您的网络环境，不听劝的将大概率拖取镜像失败！\033[0m"
-    echo -e "\033[1;37m5、代理测速正常2-3分钟左右，如某个代理测速卡很久，可按CTRL+C键终止执行，检查网络后重试（如DNS等）！\033[0m"
-    echo -e "\033[1;33m6、仅首次运行或docker_mirrors.txt文件不存在或文件中代理失效时需要测速！为了后续顺利安装请耐心等待！\033[0m"
-    echo -e "\033[1;37m7、脚本从GitHub拉取文件时会自动套用GitHub加速站，选择结果记忆到配置目录的gh_proxy.txt，失效会自动重测！\033[0m"
+    echo -e "\033[1;37m1、启动时先实测 Docker Hub 与 GitHub 的连通性，两者都能直连就跳过全部加速配置。\033[0m"
+    echo -e "\033[1;37m2、直连不通时询问是否启用加速源；同意后自动测速，挑选连接性最好的 docker 镜像代理。\033[0m"
+    echo -e "\033[1;37m3、镜像代理保存在配置目录的 docker_mirrors.txt，一行一个，越靠前优先级越高。\033[0m"
+    echo -e "\033[1;37m4、GitHub 加速站结果记忆到 gh_proxy.txt，失效后下次运行自动重测。\033[0m"
+    echo -e "\033[1;37m5、代理测速通常 2-3 分钟，某个代理卡很久可按 CTRL+C 中断后检查网络重试（如 DNS 异常）。\033[0m"
     echo -e "——————————————————————————————————————————————————————————————————————————————————"
-    read -erp "$(echo -e "\033[1;32m跳过测速将使用您当前网络和环境设置直接拉取镜像，是否跳过？（Y/N）\n\033[0m")" skip_choose_mirror
-    if ! [[ "$skip_choose_mirror" == [Yy] ]]; then
-        choose_mirrors
+    echo -e ""
+
+    INFO "正在检测网络环境（两项并行探测，最坏约 40 秒）……"
+    local hub_ok=0 gh_ok=0
+    local _tmpd="${GBOX_TMP:-/tmp}"
+    local _ghf="${_tmpd}/.gbx_gh_$$" _hubf="${_tmpd}/.gbx_hub_$$"
+    rm -f "$_ghf" "$_hubf"
+    # 并行探测：两项互不依赖，串行会让等待翻倍
+    ( check_github_direct    && : > "$_ghf"  ) &
+    local _p_gh=$!
+    ( check_dockerhub_direct && : > "$_hubf" ) &
+    local _p_hub=$!
+    wait $_p_gh $_p_hub 2>/dev/null
+    [ -f "$_ghf" ]  && gh_ok=1
+    [ -f "$_hubf" ] && hub_ok=1
+    rm -f "$_ghf" "$_hubf"
+
+    if [ $hub_ok -eq 1 ]; then
+        INFO "Docker Hub  直连可用"
+    else
+        WARN "Docker Hub  直连不通"
+    fi
+    if [ $gh_ok -eq 1 ]; then
+        INFO "GitHub      直连可用"
+    else
+        WARN "GitHub      直连不通"
     fi
     echo -e ""
-    setup_gh_proxy
+
+    # 两项都通：完全跳过加速配置
+    if [ $hub_ok -eq 1 ] && [ $gh_ok -eq 1 ]; then
+        INFO "网络畅通，跳过全部加速配置"
+        skip_choose_mirror="Y"
+        export skip_choose_mirror
+        gh_proxy="https://"
+        return 0
+    fi
+
+    # 有不通用：一次问清，不再逐项打断
+    local use_accel="Y"
+    if [ -t 0 ]; then
+        read -erp "$(echo -e "\033[1;32m检测到直连不通，是否启用加速源优化拉取速度？[Y/n]\n\033[0m")" use_accel
+    else
+        # 非交互（管道/自动化）时也接受输入，3 秒内无输入则默认启用加速
+        read -t 3 use_accel 2>/dev/null || true
+    fi
+    [ -z "$use_accel" ] && use_accel="Y"
+
+    if [[ "$use_accel" == [Nn] ]]; then
+        WARN "已选择直连，本次不使用任何加速源"
+        WARN "若后续拉取失败，删除 ${config_dir}/docker_mirrors.txt 后重新运行即可再次询问"
+        skip_choose_mirror="Y"
+        export skip_choose_mirror
+        gh_proxy="https://"
+        return 0
+    fi
+
+    # 只给不通的那一项配加速，已通的保持直连
+    echo -e ""
+    if [ $hub_ok -eq 0 ]; then
+        choose_mirrors
+    else
+        skip_choose_mirror="Y"
+        export skip_choose_mirror
+        INFO "Docker Hub 直连可用，跳过镜像测速"
+    fi
+
+    echo -e ""
+    if [ $gh_ok -eq 0 ]; then
+        setup_gh_proxy
+    else
+        gh_proxy="https://"
+        INFO "GitHub 直连可用，跳过加速站"
+    fi
 }
 
 update_gbox() {

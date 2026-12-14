@@ -1979,6 +1979,36 @@ smart_bind_loop_device() {
     fi
 }
 
+# ——— 官方直连探测：只看实测结果，不靠 IP 归属猜测 ———
+
+# GitHub 官方域名能否直连（200 视为可用；重试 3 次对抗国内链路抖动）
+check_github_direct() {
+    local try=1 code
+    while [ $try -le 3 ]; do
+        code=$(curl -s -o /dev/null -w '%{http_code}' \
+            --connect-timeout 8 --max-time 12 \
+            "https://raw.githubusercontent.com/octocat/Hello-World/master/README" 2>/dev/null)
+        [ "$code" = "200" ] && return 0
+        try=$((try + 1))
+    done
+    return 1
+}
+
+# Docker Hub 官方仓库能否直连（401 是未认证的正常响应，同样代表可达）
+check_dockerhub_direct() {
+    local try=1 code
+    while [ $try -le 3 ]; do
+        code=$(curl -s -o /dev/null -w '%{http_code}' \
+            --connect-timeout 8 --max-time 12 \
+            "https://registry-1.docker.io/v2/" 2>/dev/null)
+        case "$code" in
+            200|401) return 0 ;;
+        esac
+        try=$((try + 1))
+    done
+    return 1
+}
+
 check_proxy_health() {
     local proxy_url="$1"
     local test_url="${proxy_url}https://raw.githubusercontent.com/octocat/Hello-World/master/README"
@@ -2009,7 +2039,20 @@ setup_gh_proxy() {
         return 0
     fi
 
-    # 2) 命中缓存且仍然可用，直接复用，不再测速
+    # 2) 实测 GitHub 直连：能直连就完全跳过加速站，不测速、不写缓存绕路
+    if [ "${force}" != "--force" ]; then
+        INFO "正在检测 GitHub 直连……"
+        if check_github_direct; then
+            gh_proxy="https://"
+            mkdir -p "$cache_dir" 2>/dev/null
+            echo "$gh_proxy" > "$cache_file" 2>/dev/null
+            INFO "GitHub 直连可用，跳过加速站"
+            return 0
+        fi
+        WARN "GitHub 直连不可用，准备启用加速站"
+    fi
+
+    # 3) 命中缓存且仍然可用，直接复用，不再测速
     if [ "${force}" != "--force" ] && [ -s "$cache_file" ]; then
         local cached
         cached=$(head -n1 "$cache_file")
@@ -2886,5 +2929,5 @@ export -f INFO ERROR WARN \
     xy_media_reunzip \
     ensure_runlike emby_close_6908_port get_docker0_ip wait_emby_start wait_gbox_start \
     cleanup_invalid_loops get_loop_from_state_file update_loop_state_file check_loop_binding smart_bind_loop_device \
-    check_proxy_health setup_gh_proxy gh_curl \
+    check_proxy_health setup_gh_proxy gh_curl check_github_direct check_dockerhub_direct \
     modify_container_interactive modify_config_menu modify_mount modify_env modify_network modify_extra_params rebuild_container
