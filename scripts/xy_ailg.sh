@@ -14,6 +14,90 @@ export PATH
 # 非交互环境（TERM 为空/不存在）下 clear 会报 "I need something more specific"，这里静默兜底
 clear() { command clear 2>/dev/null || true; }
 
+# ————————————————————————————————————————————————————————————————————————————
+# 速装镜像扩容：容量核算
+# 上游 exp_ailg 是「累加」语义（再扩 30 就在原基础上 +30G），反复扩容很容易记不清
+# 一共扩了多少。这里用同目录的 <img>.gboxsize 记录累计值，并支持直接按"目标总量"
+# 输入——脚本内部换算成追加量再交给 exp_ailg，不改变镜像操作本身。
+# ————————————————————————————————————————————————————————————————————————————
+_expand_meta_file() { printf '%s.gboxsize' "$1"; }
+
+_expand_logged_g() {
+    local meta
+    meta=$(_expand_meta_file "$1")
+    [ -f "$meta" ] || { echo 0; return 0; }
+    local v
+    v=$(tr -dc '0-9' < "$meta" 2>/dev/null)
+    echo "${v:-0}"
+}
+
+_expand_save_g() {
+    local meta
+    meta=$(_expand_meta_file "$1")
+    printf '%s\n' "$2" > "$meta" 2>/dev/null || WARN "扩容记录写入 ${meta} 失败（不影响本次扩容）"
+}
+
+# 展示当前状态并询问扩容量，结果写入全局 expand_size
+ask_expand_amount() {
+    local img="$1" def="${2:-50}"
+    local logged cur_bytes cur_g mode target add
+
+    logged=$(_expand_logged_g "$img")
+    cur_bytes=0
+    [ -f "$img" ] && cur_bytes=$(stat -c%s "$img" 2>/dev/null || echo 0)
+    cur_g=$(( cur_bytes / 1024 / 1024 / 1024 ))
+
+    echo ""
+    INFO "镜像文件：${img}"
+    [ "$cur_g" -gt 0 ] && INFO "当前文件大小：${cur_g} G"
+    if [ "${logged:-0}" -gt 0 ]; then
+        INFO "本脚本累计记录已扩容：${Yellow}${logged} G${NC}"
+    else
+        INFO "当前没有扩容记录，本次输入的数值即扩容总量"
+    fi
+    echo -e "  \033[1;32m1\033[0m  追加扩容（在当前基础上继续加）"
+    echo -e "  \033[1;32m2\033[0m  设为总量（直接输入我要扩到多少 G，含已扩容部分）"
+    read -erp "请选择 [1-2，默认 1]：" mode
+    mode=${mode:-1}
+
+    if [ "$mode" = "2" ]; then
+        while :; do
+            read -erp "输入目标扩容总量（单位：GB）：" target
+            if ! printf '%s' "$target" | grep -qE '^[0-9]+$' || [ "${target:-0}" -eq 0 ]; then
+                WARN "请输入正整数"
+                continue
+            fi
+            if [ "${logged:-0}" -eq 0 ]; then
+                WARN "没有扩容记录，无法按总量换算（会把 ${target} G 当作追加量）。"
+                read -erp "仍按追加 ${target} G 继续？[y/N]：" _go
+                [[ "$_go" == [Yy] ]] || continue
+                expand_size="$target"
+            else
+                add=$(( target - logged ))
+                if [ "$add" -le 0 ]; then
+                    WARN "当前记录已扩容 ${logged} G，目标 ${target} G 不需要再扩"
+                    read -erp "重新输入？[Y/n]：" _again
+                    [[ "$_again" == [Nn] ]] && { expand_size=0; return 1; }
+                    continue
+                fi
+                INFO "换算为本次追加：${Green}${add} G${NC}（${logged} → ${target}）"
+                expand_size="$add"
+            fi
+            break
+        done
+    else
+        read -erp "输入本次要追加的大小（单位：GB，默认 ${def}）：" expand_size
+        expand_size=${expand_size:-$def}
+        if ! printf '%s' "$expand_size" | grep -qE '^[0-9]+$' || [ "${expand_size:-0}" -eq 0 ]; then
+            WARN "输入无效，按默认 ${def} G 处理"
+            expand_size="$def"
+        fi
+    fi
+
+    export expand_size
+    return 0
+}
+
 function get_emby_image() {
     local version=${1:-"4.9.0.38"}
     
@@ -66,7 +150,18 @@ function get_config_path() {
         done < <(docker ps -a | grep "$image")
     done
     if [ ${#results[@]} -eq 0 ]; then
-        ask_install_path "/etc/xiaoya" "alist/g-box 配置目录"
+        # 容器可能已被删除，但宿主机上的数据还在：先找遗留目录，别让用户从零开始
+        local _legacy _first
+        _legacy=$(detect_legacy_config_dir 2>/dev/null)
+        _first=$(printf '%s\n' "$_legacy" | head -n1)
+        if [ -n "$_first" ]; then
+            INFO "未找到 alist/g-box 容器，但检测到宿主机上已有配置目录："
+            printf '%s\n' "$_legacy" | sed 's/^/      /'
+            echo ""
+            ask_install_path "$_first" "alist/g-box 配置目录"
+        else
+            ask_install_path "/etc/xiaoya" "alist/g-box 配置目录"
+        fi
     elif [ ${#results[@]} -eq 1 ]; then
         docker_name=$(echo "${results[0]}" | awk '{print $1}')
         config_dir=$(echo "${results[0]}" | awk '{print $2}')
@@ -317,15 +412,16 @@ function user_emby_fast() {
     docker exec $docker_name ali_clear -1 > /dev/null 2>&1
     echo -e "\033[1;35m请输入您的小雅emby媒体库镜像存放路径（请确保大于${space_need}G剩余空间！）:\033[0m"
     read -r image_dir
-    echo -e "\033[1;35m请输入镜像下载后需要扩容的空间（单位：GB，默认50G可直接回车，请确保大于${space_need}G剩余空间！）:\033[0m"
-    read -r expand_size
-    expand_size=${expand_size:-50}
+    echo -e "\033[1;36m—— 媒体库镜像扩容设置 ——\033[0m"
+    ask_expand_amount "${image_dir}/${emby_img}" 50 || exit 1
+    local expand_size_media=${expand_size}
     echo -e "\033[1;35m请输入您的小雅emby的config镜像存放路径（请确保大于${space_need_config}G剩余空间！与媒体库镜像一致可直接回车！）:\033[0m"
     read -r image_dir_config
     image_dir_config=${image_dir_config:-${image_dir}}
-    echo -e "\033[1;35m请输入镜像下载后需要扩容的空间（单位：GB，默认10G可直接回车，请确保大于${space_need_config}G剩余空间！）:\033[0m"
-    read -r expand_size_config
-    expand_size_config=${expand_size_config:-10}
+    echo -e "\033[1;36m—— config 镜像扩容设置 ——\033[0m"
+    ask_expand_amount "${image_dir_config}/${emby_img_config}" 10 || exit 1
+    local expand_size_config=${expand_size}
+    expand_size=${expand_size_media}
     # 先询问用户 115 网盘空间是否足够
     read -p "使用115下载镜像请确保cookie正常且网盘剩余空间不低于100G，（按Y/y 确认，按任意键走阿里云盘下载！）: " ok_115
     check_path $image_dir
@@ -464,9 +560,11 @@ function user_emby_fast() {
         if [ -f "$image_dir/$emby_img" ]; then
             docker run -i --privileged --rm --net=host -v ${image_dir}:/ailg -v $media_dir:/mount_emby ailg/ggbond:latest \
                 bash -c "exp_ailg \"/ailg/${emby_img}\" \"/mount_emby\" ${expand_size} || { echo '执行媒体库镜像扩容失败'; exit 1; }"
+            [ $? -eq 0 ] && _expand_save_g "${image_dir}/${emby_img}" "${expand_size:-0}"
         else
             docker run -i --privileged --rm --net=host -v ${image_dir}:/ailg -v $media_dir:/mount_emby ailg/ggbond:latest \
                 bash -c "exp_ailg \"/ailg/${emby_ailg}\" \"/mount_emby\" ${expand_size} || { echo '执行媒体库镜像扩容失败'; exit 1; }"
+            [ $? -eq 0 ] && _expand_save_g "${image_dir}/${emby_ailg}" "${expand_size:-0}"
         fi
     else
         INFO "本地已有镜像，无需重新下载！"
@@ -479,10 +577,12 @@ function user_emby_fast() {
             INFO "开始处理配置文件镜像..."
             docker run -i --privileged --rm --net=host -v ${image_dir_config}:/ailg_config -v $config_mount_dir:/mount_config ailg/ggbond:latest \
                 bash -c "strmhelper \"/ailg_config/${emby_img_config}\" \"/mount_config\" \"${strmhelper_mode}\" && exp_ailg \"/ailg_config/${emby_img_config}\" \"/mount_config\" ${expand_size_config} || { echo '执行strmhelper失败'; exit 1; }"
+            [ $? -eq 0 ] && _expand_save_g "${image_dir_config}/${emby_img_config}" "${expand_size_config:-0}"
         elif [ -f "$image_dir_config/$emby_ailg_config" ]; then
             INFO "开始解压配置文件镜像..."
             docker run -i --privileged --rm --net=host -v ${image_dir_config}:/ailg_config -v $config_mount_dir:/mount_config ailg/ggbond:latest \
                 bash -c "strmhelper \"/ailg_config/${emby_ailg_config}\" \"/mount_config\" \"${strmhelper_mode}\" && exp_ailg \"/ailg_config/${emby_img_config}\" \"/mount_config\" ${expand_size_config} || { echo '执行strmhelper失败'; exit 1; }"
+            [ $? -eq 0 ] && _expand_save_g "${image_dir_config}/${emby_ailg_config}" "${expand_size_config:-0}"
         else
             WARN "配置文件镜像不存在，跳过处理"
         fi
@@ -1633,8 +1733,6 @@ expand_img() {
 
             while :; do
                 read -erp "输入序号：" img_select
-                WARN "注：扩容后镜像文件所在磁盘至少保留3G空间，比如所在磁盘\033[1;33m剩余100G\033[0m空间，扩容数值不能超过\033[1;33m97\033[0m！"
-                read -erp "输入您要扩容的大小（单位：GB）：" expand_size
                 if [ "${img_select}" -gt 0 ] && [ "${img_select}" -le ${#img_order[@]} ]; then
                     selected_entry=${img_order[$((img_select - 1))]}
                     emby_name=${selected_entry%%:*}
@@ -1646,10 +1744,14 @@ expand_img() {
                         img_mount=${img_path%/*.img}/emby-xy
                     fi
 
+                    WARN "注：扩容后镜像文件所在磁盘至少保留3G空间，比如所在磁盘\033[1;33m剩余100G\033[0m空间，扩容数值不能超过\033[1;33m97\033[0m！"
+                    ask_expand_amount "$img_path" 50 || { break; }
                     expand_diy_img_path "$expand_type"
                     break
                 elif [ "${img_select}" -eq 0 ]; then
                     get_img_path "$expand_type"
+                    WARN "注：扩容后镜像文件所在磁盘至少保留3G空间，比如所在磁盘\033[1;33m剩余100G\033[0m空间，扩容数值不能超过\033[1;33m97\033[0m！"
+                    ask_expand_amount "$img_path" 50 || { break; }
                     expand_diy_img_path "$expand_type"
                     cleanup_invalid_loops "${img_path}"
                     
@@ -1663,6 +1765,8 @@ expand_img() {
         else
             ERROR "未找到可扩容的${expand_type}镜像，请手动输入路径"
             get_img_path "$expand_type"
+            WARN "注：扩容后镜像文件所在磁盘至少保留3G空间，比如所在磁盘\033[1;33m剩余100G\033[0m空间，扩容数值不能超过\033[1;33m97\033[0m！"
+            ask_expand_amount "$img_path" 50 || { return; }
             expand_diy_img_path "$expand_type"
             cleanup_invalid_loops "${img_path}"
             
@@ -1672,9 +1776,7 @@ expand_img() {
     else
         ERROR "未找到任何emby容器，请手动输入镜像路径"
         get_img_path "$expand_type"
-        echo -e "\033[1;35m请输入镜像下载后需要扩容的空间（单位：GB，默认50G可直接回车，请确保扩容后剩余空间大于5G！）:\033[0m"
-        read -r expand_size
-        expand_size=${expand_size:-50}
+        ask_expand_amount "$img_path" 50 || { return; }
         expand_diy_img_path "$expand_type"
         cleanup_invalid_loops "${img_path}"
         
@@ -1709,11 +1811,20 @@ expand_diy_img_path() {
     
     docker run -i --privileged --rm --net=host -v ${image_dir}:/ailg -v ${img_mount}:/mount_emby ailg/ggbond:latest \
         exp_ailg "/ailg/$emby_img" "/mount_emby" ${expand_size}
-    
+    local _exp_rc=$?
+
+    if [ $_exp_rc -eq 0 ]; then
+        local _prev_g _new_g
+        _prev_g=$(_expand_logged_g "${img_path}")
+        _new_g=$(( ${_prev_g:-0} + ${expand_size:-0} ))
+        _expand_save_g "${img_path}" "$_new_g"
+        INFO "已记录累计扩容量：${_new_g} G"
+    fi
+
     if [[ "$img_type" == "config" ]]; then
-        [ $? -eq 0 ] && INFO "配置镜像扩容完成！" || WARN "配置镜像扩容失败，请检查日志！"
+        [ $_exp_rc -eq 0 ] && INFO "配置镜像扩容完成！" || WARN "配置镜像扩容失败，请检查日志！"
     else
-        [ $? -eq 0 ] && docker start ${emby_name} || WARN "如扩容失败，请重启设备手动关闭emby和小雅爬虫容器后重试！"
+        [ $_exp_rc -eq 0 ] && docker start ${emby_name} || WARN "如扩容失败，请重启设备手动关闭emby和小雅爬虫容器后重试！"
     fi
 }
 
@@ -2147,7 +2258,17 @@ function user_gbox() {
             ask_install_path "/etc/g-box" "G-Box 安装路径"
         fi
     else
-        ask_install_path "/etc/g-box" "G-Box 安装路径"
+        local _legacy_gb _first_gb
+        _legacy_gb=$(detect_legacy_config_dir 2>/dev/null)
+        _first_gb=$(printf '%s\n' "$_legacy_gb" | head -n1)
+        if [ -n "$_first_gb" ]; then
+            INFO "未找到 alist/g-box 容器，但检测到宿主机上已有配置目录："
+            printf '%s\n' "$_legacy_gb" | sed 's/^/      /'
+            echo ""
+            ask_install_path "$_first_gb" "G-Box 安装路径"
+        else
+            ask_install_path "/etc/g-box" "G-Box 安装路径"
+        fi
     fi
     if [[ -f "${config_dir}/atv.mv.db" ]]; then
         INFO "${Yellow}检测到旧的g-box配置文件！${NC}"

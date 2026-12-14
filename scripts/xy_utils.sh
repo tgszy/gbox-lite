@@ -277,6 +277,27 @@ check_path() {
 
 # ask_install_path <推荐路径> <用途说明> [目标变量名，默认 config_dir]
 # 回车采纳推荐值，也可输入任意绝对路径；随后沿用原版 check_path 做存在性校验与创建
+# 探测遗留的 xiaoya/g-box 配置目录（容器已被删除、但数据还在宿主机上的场景）
+# 只做有限路径的 glob，不递归全盘扫描；用「有效判据」过滤掉空壳目录
+detect_legacy_config_dir() {
+    local c found=()
+    for c in \
+        /etc/xiaoya /etc/g-box \
+        /vol*/[0-9]*/xiaoya/g-box /vol*/[0-9]*/xiaoya \
+        /volume*/xiaoya/g-box /volume*/xiaoya \
+        /mnt/*/xiaoya/g-box /mnt/*/xiaoya \
+        /data/xiaoya/g-box /opt/xiaoya/g-box; do
+        [ -d "$c" ] || continue
+        # 有效配置目录至少要有一个能证明"这里装过"的文件
+        if [ -f "$c/atv.mv.db" ] || [ -f "$c/docker_address.txt" ] || \
+           [ -f "$c/myopentoken.txt" ] || [ -f "$c/mytoken.txt" ]; then
+            found+=("$c")
+        fi
+    done
+    [ ${#found[@]} -eq 0 ] && return 1
+    printf '%s\n' "${found[@]}"
+}
+
 ask_install_path() {
     local def="$1" what="${2:-配置目录}" var="${3:-config_dir}" input
 
@@ -2981,7 +3002,7 @@ rebuild_container() {
 }
 
 export -f INFO ERROR WARN \
-    check_path ask_install_path check_port check_space check_root check_env check_loop_support check_qnap \
+    check_path ask_install_path detect_legacy_config_dir check_port check_space check_root check_env check_loop_support check_qnap \
     setup_status command_exists \
     docker_pull update_ailg restore_containers restore_containers_simple \
     xy_media_reunzip \
