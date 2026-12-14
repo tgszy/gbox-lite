@@ -2078,16 +2078,32 @@ setup_gh_proxy() {
     fi
 
     # 2) 实测 GitHub 直连：能直连就完全跳过加速站，不测速、不写缓存绕路
+    # GBOX_GH_DIRECT 由启动探测（fuck_docker）传入，1=已确认可用、0=已确认不可用
+    # 有结论时直接采信，避免同一轮里再花 45 秒重探一遍
     if [ "${force}" != "--force" ]; then
-        INFO "正在检测 GitHub 直连……"
-        if check_github_direct; then
-            gh_proxy="https://"
-            mkdir -p "$cache_dir" 2>/dev/null
-            echo "$gh_proxy" > "$cache_file" 2>/dev/null
-            INFO "GitHub 直连可用，跳过加速站"
-            return 0
-        fi
-        WARN "GitHub 直连不可用，准备启用加速站"
+        case "${GBOX_GH_DIRECT:-}" in
+            1)
+                gh_proxy="https://"
+                mkdir -p "$cache_dir" 2>/dev/null
+                echo "$gh_proxy" > "$cache_file" 2>/dev/null
+                INFO "GitHub 直连可用，跳过加速站"
+                return 0
+                ;;
+            0)
+                WARN "GitHub 直连不可用，准备启用加速站"
+                ;;
+            *)
+                INFO "正在检测 GitHub 直连……"
+                if check_github_direct; then
+                    gh_proxy="https://"
+                    mkdir -p "$cache_dir" 2>/dev/null
+                    echo "$gh_proxy" > "$cache_file" 2>/dev/null
+                    INFO "GitHub 直连可用，跳过加速站"
+                    return 0
+                fi
+                WARN "GitHub 直连不可用，准备启用加速站"
+                ;;
+        esac
     fi
 
     # 3) 命中缓存且仍然可用，直接复用，不再测速

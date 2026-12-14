@@ -111,6 +111,7 @@ cleanup() {
         "${GBOX_TMP}/cronjob.tmp"
         "${GBOX_TMP}/cron.log"
         "${GBOX_TMP}/xy_utils.sh"
+        "${GBOX_TMP}/xy_sync.sh"
     )
     
     for file in "${temp_files[@]}"; do

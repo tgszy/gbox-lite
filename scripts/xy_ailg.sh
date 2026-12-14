@@ -2438,6 +2438,9 @@ fuck_docker() {
     [ -f "$_hubf" ] && hub_ok=1
     rm -f "$_ghf" "$_hubf"
 
+    # 把 GitHub 探测结论传给 setup_gh_proxy，避免它再花 45 秒重探一遍
+    export GBOX_GH_DIRECT=$gh_ok
+
     if [ $hub_ok -eq 1 ]; then
         INFO "Docker Hub  直连可用"
     else

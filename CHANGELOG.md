@@ -27,6 +27,12 @@
 - 该路径同时决定 G-Box 容器挂载、`mount_ailg`、`diy_mount.txt`、`emby_server.txt`、`docker_mirrors.txt` 的位置，因此不另起一套目录体系，避免 Emby 挂载、xy-emd 和 img 关联行为与原版产生偏差
 - 重装流程保留原版「按 N 重输路径」的入口，仅把提示措辞写清楚
 
+### 优化：启动探测结论复用，少等 45 秒
+
+- `fuck_docker` 探测完把结果通过 `GBOX_GH_DIRECT` 传给 `setup_gh_proxy`，同一次运行内不再重复探测 GitHub
+- 实测启动一次原本要等「45 秒探测 + 45 秒复核」，现在只需 45 秒
+- 顺手补上 `install.sh` 退出清理漏掉的 `xy_sync.sh`（原先会残留在 `/tmp`）
+
 ---
 
 ## v0.1.1
