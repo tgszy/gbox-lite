@@ -2457,6 +2457,8 @@ function user_gbox() {
         rm -f ${GBOX_TMP}/share_resources.sh
     fi
     
+    ask_proxy_config
+
     mkdir -p "$config_dir/data"
     docker run -d --name=g-box --net=host \
         -v "$config_dir":/data \
@@ -2487,6 +2489,91 @@ function user_gbox() {
 }
 
 
+
+# ── 小雅启动文件下载代理 ──────────────────────────────────────────────────────
+# 容器内 /entrypoint.sh 会读取 /data/proxy.txt（宿主机即 <配置目录>/proxy.txt），
+# 存在时导出 HTTP_PROXY / HTTPS_PROXY 并自动排除 *.aliyundrive.com。
+# 注意：只影响 wget/curl 这类 shell 下载，Java 侧的网盘请求不读这两个变量。
+check_lan_proxy() {
+    local proxy_url="$1"
+    local out
+    out=$(curl -s --max-time 12 -x "$proxy_url" "https://data.xiaoya.pro/version.txt" 2>/dev/null)
+    echo "$out" | grep -qE '^[0-9]+(\.[0-9]+)+$'
+}
+
+ask_proxy_config() {
+    local proxy_file="${config_dir}/proxy.txt"
+    local proxy_url="" ans=""
+
+    # 非交互环境直接跳过，避免管道安装时卡住
+    [ ! -t 0 ] && return 0
+
+    echo ""
+    echo -e "${Blue}────────────── 小雅启动文件下载代理（可选） ──────────────${NC}"
+    INFO "小雅每次启动会核对并更新 4 个文件："
+    INFO "  index.zip（17MB）/ update.zip / tvbox.zip / strm.zip"
+    INFO "官方源 data.xiaoya.pro 在国内直连常只有 1~2 KB/s，"
+    INFO "而容器下载超时只有 10 分钟，往往下不完就失败、回滚旧索引。"
+    INFO "如果局域网里有代理（Clash / v2rayN / v2raya 等），可以让这 4 个文件走代理下载。"
+    INFO "${Yellow}只影响这 4 个文件的下载，115 / 阿里云盘的请求不走代理。${NC}"
+    echo ""
+
+    if [ -s "$proxy_file" ]; then
+        proxy_url=$(head -n1 "$proxy_file" | tr -d ' \r\n')
+        INFO "检测到已配置代理：${Green}${proxy_url}${NC}"
+        read -erp "$(WARN "是否修改？（Y/N）")" ans
+        ans=$(echo "$ans" | tr -d ' \r\n')
+        if [[ ! ${ans:0:1} == [Yy] ]]; then
+            INFO "保留原有配置，跳过"
+            return 0
+        fi
+    else
+        read -erp "$(WARN "是否配置代理？（Y/N，直接回车跳过）")" ans
+        ans=$(echo "$ans" | tr -d ' \r\n')
+        if [[ ! ${ans:0:1} == [Yy] ]]; then
+            INFO "已跳过。以后需要的话，往这个文件写一行代理地址即可："
+            INFO "  ${Green}${proxy_file}${NC}"
+            return 0
+        fi
+    fi
+
+    while true; do
+        read -erp "$(INFO "代理地址（如 http://192.168.1.100:7890）: ")" proxy_url
+        proxy_url=$(echo "$proxy_url" | tr -d ' \r\n')
+        if [ -z "$proxy_url" ]; then
+            INFO "未输入，跳过"
+            return 0
+        fi
+        # 允许省略 http://
+        case "$proxy_url" in
+            http://*|https://*) ;;
+            *) proxy_url="http://${proxy_url}" ;;
+        esac
+        proxy_url="${proxy_url%/}"
+        if ! echo "$proxy_url" | grep -qE '^https?://[^/]+:[0-9]{1,5}$'; then
+            ERROR "格式不对，应为 http://IP:端口"
+            continue
+        fi
+        break
+    done
+
+    WARN "正在测试代理连通性……"
+    if check_lan_proxy "$proxy_url"; then
+        INFO "代理可用"
+    else
+        WARN "通过该代理访问小雅源没成功（也可能只是源本身慢）。"
+        read -erp "$(WARN "是否仍然保存？（Y/N）")" ans
+        ans=$(echo "$ans" | tr -d ' \r\n')
+        if [[ ! ${ans:0:1} == [Yy] ]]; then
+            INFO "已放弃保存"
+            return 0
+        fi
+    fi
+
+    echo "$proxy_url" > "$proxy_file"
+    INFO "已写入 ${Green}${proxy_file}${NC}"
+    INFO "容器启动时会自动读取，重启 G-Box 后生效"
+}
 
 choose_mirrors() {
     [ -z "${config_dir}" ] && get_config_path
