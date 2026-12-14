@@ -133,6 +133,7 @@ export GBOX_PROBE_URL="$_gh_probe"
 
 GH_ACCELS=(
     "https://ghfast.top"
+    "https://tvv.tw"
     "https://github.tbedu.top"
 )
 
@@ -481,8 +482,14 @@ download_with_progress() {
     total=$(_fetch_total "$url")
 
     : > "$out" 2>/dev/null
-    curl -sL --connect-timeout 15 --max-time 120 --speed-time 20 --speed-limit 5120 \
-        "$url" -o "$out" &
+    local errf="${GBOX_TMP}/.gbx_err_$$"
+    : > "$errf" 2>/dev/null
+    # --retry：加速站偶发断流，先让 curl 自己重试两次再放弃
+    # 低速限速阈值放宽到 2KB/s 持续 30s，避免中国移动网络起步阶段被误杀
+    curl -sL --connect-timeout 15 --max-time 180 \
+        --retry 2 --retry-delay 1 --retry-connrefused \
+        --speed-time 30 --speed-limit 2048 \
+        "$url" -o "$out" 2>"$errf" &
     local pid=$!
 
     local cur
@@ -500,6 +507,7 @@ download_with_progress() {
     local rc=$?
     cur=$(stat -c%s "$out" 2>/dev/null || echo 0)
 
+    rm -f "$errf"
     if [ "$rc" -eq 0 ] && [ "$cur" -gt 0 ]; then
         if [ "$total" -gt 0 ] 2>/dev/null; then
             printf "\r\033[2K  %-13s [ %9s / %9s  100%% ]\n" \
@@ -510,6 +518,10 @@ download_with_progress() {
         return 0
     fi
     printf "\r\033[2K  %-13s [     下载失败     ]\n" "$label"
+    if [ -s "$errf" ]; then
+        echo -e "  ${Yellow}原因：$(tr '\n' ' ' < "$errf" | cut -c1-140)${Font}"
+    fi
+    rm -f "$errf"
     return 1
 }
 

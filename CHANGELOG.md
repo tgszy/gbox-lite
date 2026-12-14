@@ -5,6 +5,11 @@
 
 ---
 
+## v0.1.4 补丁 2
+
+7. **单文件下载失败导致整轮中断**。NAS 复验时 `xy_ailg.sh` 成功、`xy_utils.sh` 连续三个源全失败（加速站瞬时断流最典型的表现就是连接建立后 0 字节断开）。下载参数改为 `--retry 2 --retry-delay 1 --retry-connrefused`，限速判死阈值从 5KB/s×20s 放宽到 2KB/s×30s（国内链路起步阶段常被误杀），失败时把 curl 的真实报错打出来而不是只显示「下载失败」。
+8. **补一个备用加速站**。`github.tbedu.top` 已长期不可用，加入 `tvv.tw` 排在它前面。
+
 ## v0.1.4 补丁
 
 6. **下载进度里部分文件显示「总大小未知」**。走加速站时 `curl -sIL` 会拿到多段响应（302 + 200），旧逻辑取最后一条 `Content-Length`，不稳定；chunked 响应干脆没有。改为「`Content-Length` 与 `Content-Range` 取最大值」，仍未取到再用 `Range: bytes=0-0` 探查一次。
