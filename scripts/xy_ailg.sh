@@ -564,7 +564,7 @@ function user_emby_fast() {
         else
             docker run -i --privileged --rm --net=host -v ${image_dir}:/ailg -v $media_dir:/mount_emby ailg/ggbond:latest \
                 bash -c "exp_ailg \"/ailg/${emby_ailg}\" \"/mount_emby\" ${expand_size} || { echo '执行媒体库镜像扩容失败'; exit 1; }"
-            [ $? -eq 0 ] && _expand_save_g "${image_dir}/${emby_ailg}" "${expand_size:-0}"
+            [ $? -eq 0 ] && _expand_save_g "${image_dir}/${emby_img}" "${expand_size:-0}"
         fi
     else
         INFO "本地已有镜像，无需重新下载！"
@@ -582,7 +582,7 @@ function user_emby_fast() {
             INFO "开始解压配置文件镜像..."
             docker run -i --privileged --rm --net=host -v ${image_dir_config}:/ailg_config -v $config_mount_dir:/mount_config ailg/ggbond:latest \
                 bash -c "strmhelper \"/ailg_config/${emby_ailg_config}\" \"/mount_config\" \"${strmhelper_mode}\" && exp_ailg \"/ailg_config/${emby_img_config}\" \"/mount_config\" ${expand_size_config} || { echo '执行strmhelper失败'; exit 1; }"
-            [ $? -eq 0 ] && _expand_save_g "${image_dir_config}/${emby_ailg_config}" "${expand_size_config:-0}"
+            [ $? -eq 0 ] && _expand_save_g "${image_dir_config}/${emby_img_config}" "${expand_size_config:-0}"
         else
             WARN "配置文件镜像不存在，跳过处理"
         fi
