@@ -1,0 +1,9 @@
+# 强制 shell 脚本使用 LF，避免 Windows 检出后出现 "bash\r: No such file or directory"
+*.sh        text eol=lf
+*.md        text eol=lf
+LICENSE     text eol=lf
+
+# 明确标记为二进制，GitHub 不参与 diff
+*.img       binary
+*.tgz       binary
+*.tar.gz    binary
