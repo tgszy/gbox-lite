@@ -2412,6 +2412,12 @@ choose_mirrors() {
 
 
 fuck_docker() {
+    # 由 install.sh 启动时，网络检测与加速配置已在安装阶段完成
+    # 结论通过 GBOX_NET_READY / skip_choose_mirror / gh_proxy 传进来，这里不再重复探测
+    if [ "${GBOX_NET_READY:-}" = "1" ]; then
+        INFO "网络环境已在安装阶段检测完成，跳过重复探测"
+        return 0
+    fi
     clear
     echo -e "\n"
     echo -e "———————————————————————————————————— \033[1;33mA  I  老  G\033[0m —————————————————————————————————"

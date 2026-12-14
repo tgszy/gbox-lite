@@ -122,27 +122,80 @@ cleanup() {
 # 注册退出清理
 trap cleanup EXIT INT TERM
 
-# 脚本分发源：直连 + 两个加速站，实际顺序由下面的网络探测决定
+# ————————————————————————————————————————————————————————————————————————————
+# 分发源
+# ————————————————————————————————————————————————————————————————————————————
 _repo_raw="https://raw.githubusercontent.com/${GH_OWNER}/${GH_REPO}/${GH_BRANCH}"
 _raw_base="${_repo_raw}/scripts"
-_gh_probe="${_raw_base}/xy_ailg.sh"    # 直接拿真正要下载的脚本试，判得更准
+_gh_probe="${_raw_base}/xy_ailg.sh"
 # 传给 xy_utils.sh 的 check_github_direct，让两处探测用同一个目标、同一套判据
 export GBOX_PROBE_URL="$_gh_probe"
-_ACCEL_URLS=(
-    "https://ghfast.top/${_raw_base}"
-    "https://github.tbedu.top/${_raw_base}"
-)
-BASE_URLS=()          # 由 pick_source 按实测结果填充
 
-# 探测直连是否"真的能用"：15 秒内必须把脚本拉下来（>100KB）才算通
-# 只看状态码不够 —— 国内常见 200 但速度只有几 KB/s，拉 147KB 会超时失败
-# 301/302 不算通：常是被劫持或运营商插页
-# 要求 3 次里至少 2 次达标：实测常出现"1 次通、2 次 000"，一次侥幸成功不代表整条链路可用
-probe_http() {
-    local url="$1" try=1 ok=0 out code size
+GH_ACCELS=(
+    "https://ghfast.top"
+    "https://github.tbedu.top"
+)
+
+SCRIPT_FILES=(
+    "xy_ailg.sh"
+    "xy_utils.sh"
+    "xy_sync.sh"
+)
+
+# 网络检测结论
+DOCKER_HUB_OK=0
+GITHUB_OK=0
+GH_BASE=""            # 实际用于下载的 scripts 前缀
+GH_PROXY_VALUE="https://"   # 写进 gh_proxy.txt 的值
+
+# ————————————————————————————————————————————————————————————————————————————
+# 显示工具
+# ————————————————————————————————————————————————————————————————————————————
+_fmt_size() {
+    local b="${1:-0}"
+    if [ "$b" -ge 1048576 ] 2>/dev/null; then
+        awk -v b="$b" 'BEGIN{printf "%.1fMB", b/1048576}'
+    elif [ "$b" -ge 1024 ] 2>/dev/null; then
+        awk -v b="$b" 'BEGIN{printf "%.1fKB", b/1024}'
+    else
+        printf '%sB' "$b"
+    fi
+}
+
+# 单行转轮 + 覆盖刷新（\r + 清行），不依赖中文宽度
+_spin_line() {
+    printf "\r\033[2K  %s %s" "$1" "$2"
+}
+_clear_line() {
+    printf "\r\033[2K"
+}
+
+# ————————————————————————————————————————————————————————————————————————————
+# 网络探测
+# ————————————————————————————————————————————————————————————————————————————
+
+# Docker Hub：401 是未认证的正常响应，同样代表可达
+probe_dockerhub() {
+    local try=1 code
+    while [ $try -le 3 ]; do
+        code=$(curl -s -o /dev/null -w '%{http_code}' \
+            --connect-timeout 8 --max-time 12 \
+            "https://registry-1.docker.io/v2/" 2>/dev/null)
+        case "$code" in
+            200|401) return 0 ;;
+        esac
+        try=$((try + 1))
+    done
+    return 1
+}
+
+# GitHub：15 秒内把真实脚本拉到 >100KB 才算通，3 次里至少 2 次达标
+# 只认 200；301/302 常是被劫持或运营商插页
+probe_github() {
+    local try=1 ok=0 out code size
     while [ $try -le 3 ]; do
         out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
-            --connect-timeout 8 --max-time 15 "$url" 2>/dev/null)
+            --connect-timeout 8 --max-time 15 "$_gh_probe" 2>/dev/null)
         code="${out%%|*}"
         size="${out##*|}"
         if [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 100000 ] 2>/dev/null; then
@@ -154,78 +207,286 @@ probe_http() {
     return 1
 }
 
-SCRIPT_FILES=(
-    "xy_ailg.sh"
-    "xy_utils.sh"
-    "xy_sync.sh"
-)
+# 并行探测两项，过程中显示转轮与已用时间，结束后输出结论表
+net_check() {
+    echo ""
+    echo -e "${INFO} 第一步：检测本地网络环境"
+    echo ""
 
-# 下载脚本
-utils_success=0
-download_success=0
-sync_success=0
+    local hubf="${GBOX_TMP}/.gbx_hub_$$"
+    local ghf="${GBOX_TMP}/.gbx_gh_$$"
+    rm -f "$hubf" "$ghf"
 
-PREFERRED_BASE=""   # 记住上次成功的源，后续文件优先命中，避免重复试死源
+    ( probe_dockerhub && : > "$hubf" ) &
+    local p1=$!
+    ( probe_github   && : > "$ghf"  ) &
+    local p2=$!
 
-download_file() {
-    local file=$1
-    local success=1
-
-    # 上次成功的源排最前，其余按 BASE_URLS 原顺序
-    local urls=()
-    [ -n "$PREFERRED_BASE" ] && urls+=("$PREFERRED_BASE")
-    local b
-    for b in "${BASE_URLS[@]}"; do
-        [ "$b" = "$PREFERRED_BASE" ] || urls+=("$b")
+    local start=$SECONDS i=0
+    local frames=('|' '/' '-' '\')
+    while kill -0 $p1 2>/dev/null || kill -0 $p2 2>/dev/null; do
+        local s1="…" s2="…"
+        [ -f "$hubf" ] && s1="完成"
+        [ -f "$ghf" ]  && s2="完成"
+        _spin_line "${frames[$((i % 4))]}" "正在探测  Docker Hub:${s1}   GitHub:${s2}   （已用 $((SECONDS - start))s）"
+        i=$((i + 1))
+        sleep 0.25
     done
+    wait $p1 $p2 2>/dev/null
 
-    for base_url in "${urls[@]}"; do
-        local url="${base_url}/${file}"
-        if command -v curl >/dev/null 2>&1; then
-            download_cmd="curl -sL --connect-timeout 15 --max-time 120 --speed-time 20 --speed-limit 5120 $url -o ${GBOX_TMP}/${file}"
-        else
-            download_cmd="wget -qO ${GBOX_TMP}/${file} --timeout=20 --tries=1 $url"
-        fi
+    [ -f "$hubf" ] && DOCKER_HUB_OK=1
+    [ -f "$ghf" ]  && GITHUB_OK=1
+    rm -f "$hubf" "$ghf"
 
-        INFO "正在下载 ${file}（最多等 120 秒，低于 5KB/s 自动换源）..."
-        if eval "$download_cmd"; then
-            if [ -s "${GBOX_TMP}/${file}" ]; then
-                # 移除UTF-8 BOM
-                sed -i '1s/^\xEF\xBB\xBF//' "${GBOX_TMP}/${file}"
-                case "$file" in
-                    "xy_ailg.sh")
-                        if grep -q "fuck_docker" "${GBOX_TMP}/${file}"; then
-                            success=0
-                            PREFERRED_BASE="$base_url"
-                            break
-                        fi
-                        ;;
-                    "xy_utils.sh")
-                        if grep -q "setup_colors" "${GBOX_TMP}/${file}"; then
-                            success=0
-                            PREFERRED_BASE="$base_url"
-                            break
-                        fi
-                        ;;
-                    "xy_sync.sh")
-                        if grep -q "xy_emby_sync" "${GBOX_TMP}/${file}"; then
-                            success=0
-                            PREFERRED_BASE="$base_url"
-                            break
-                        fi
-                        ;;
-                esac
-            fi
-            [ $success -eq 1 ] && rm -f "${GBOX_TMP}/${file}"
-        else
-            WARN "从 ${url} 下载失败,尝试其他源..."
-        fi
-    done
-    
-    return $success
+    _clear_line
+    local cost=$((SECONDS - start))
+    if [ $DOCKER_HUB_OK -eq 1 ]; then
+        echo -e "  ${Green}✔${Font} Docker Hub   ${Green}直连可用${Font}"
+    else
+        echo -e "  ${Red}✘${Font} Docker Hub   ${Red}直连不通${Font}"
+    fi
+    if [ $GITHUB_OK -eq 1 ]; then
+        echo -e "  ${Green}✔${Font} GitHub       ${Green}直连可用${Font}"
+    else
+        echo -e "  ${Red}✘${Font} GitHub       ${Red}直连不通${Font}"
+    fi
+    echo -e "  ${Font}检测用时 ${cost}s${Font}"
+    echo ""
 }
 
-# 本地模式：如果本脚本同目录下已有 scripts/*.sh，直接使用，无需联网下载
+# ————————————————————————————————————————————————————————————————————————————
+# Docker 镜像加速源
+# ————————————————————————————————————————————————————————————————————————————
+DOCKER_MIRRORS=(
+    "docker.gbox.us.kg"
+    "hub.rat.dev"
+    "docker.1ms.run"
+    "dk.nastool.de"
+    "docker.aidenxin.xyz"
+    "dockerhub.anzu.vip"
+    "proxy.1panel.live"
+    "freeno.xyz"
+    "docker.adysec.com"
+    "dockerhub.icu"
+)
+
+# 找现有的 G-Box / alist 配置目录（与原版 get_config_path 的默认值保持一致）
+detect_config_dir() {
+    local c="" name
+    if command -v docker >/dev/null 2>&1; then
+        while IFS= read -r name; do
+            case "$name" in
+                g-box|alist*|xiaoya*|*-ailg*)
+                    c=$(docker inspect "$name" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' 2>/dev/null)
+                    [ -n "$c" ] && break
+                    ;;
+            esac
+        done < <(docker ps -a --format '{{.Names}}' 2>/dev/null)
+    fi
+    [ -z "$c" ] && c="/etc/xiaoya"
+    printf '%s' "$c"
+}
+
+setup_docker_mirrors() {
+    local cfg mfile
+    cfg=$(detect_config_dir)
+    mfile="${cfg}/docker_mirrors.txt"
+
+    if [ -s "$mfile" ]; then
+        INFO "已有镜像代理配置，直接复用：${mfile}"
+        sed 's/^/      /' "$mfile"
+        echo ""
+        return 0
+    fi
+
+    echo -e "${INFO} 第二步：Docker Hub 直连不通，开始测速镜像源（共 ${#DOCKER_MIRRORS[@]} 个）"
+    echo ""
+
+    local tmpd="${GBOX_TMP}/.gbx_mir_$$"
+    rm -rf "$tmpd"
+    mkdir -p "$tmpd"
+
+    local pids=() m
+    for m in "${DOCKER_MIRRORS[@]}"; do
+        (
+            local t
+            t=$(curl -s -o /dev/null -w '%{time_total}' \
+                --head --connect-timeout 4 --max-time 8 \
+                "https://${m}/v2/" 2>/dev/null) || exit 1
+            [ -z "$t" ] && exit 1
+            awk -v t="$t" 'BEGIN{ if (t+0 <= 0) exit 1 }' || exit 1
+            printf '%s %s\n' "$t" "$m" > "${tmpd}/$(printf '%s' "$m" | tr '/.:' '___')"
+        ) &
+        pids+=($!)
+    done
+
+    local start=$SECONDS i=0 frames=('|' '/' '-' '\')
+    while :; do
+        local running=0 p
+        for p in "${pids[@]}"; do
+            kill -0 "$p" 2>/dev/null && running=$((running + 1))
+        done
+        [ $running -eq 0 ] && break
+        _spin_line "${frames[$((i % 4))]}" "镜像源并行测速中…… 剩余 ${running} 个（已用 $((SECONDS - start))s）"
+        i=$((i + 1))
+        sleep 0.2
+    done
+    wait 2>/dev/null
+    _clear_line
+
+    local ranked=""
+    ranked=$(cat "${tmpd}"/* 2>/dev/null | sort -n | awk '{print $2}')
+    rm -rf "$tmpd"
+
+    if [ -z "$ranked" ]; then
+        WARN "所有镜像源均不可达，保持直连"
+        echo ""
+        return 1
+    fi
+
+    echo -e "  ${Font}可达源（按响应速度排序）：${Font}"
+    echo "$ranked" | head -n 5 | nl -w4 -s'. ' | sed 's/^/  /'
+    echo ""
+
+    # 前两名做真实拉取验证；没有 docker 环境时按速度直接取
+    local picked=()
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        echo -e "${INFO} 正在做真实拉取验证（最多测前 3 名）"
+        local tries=0
+        while IFS= read -r m; do
+            [ -z "$m" ] && continue
+            [ ${#picked[@]} -ge 2 ] && break
+            [ $tries -ge 3 ] && break
+            tries=$((tries + 1))
+            printf "\r\033[2K  验证 %s ……（第 %d 个）" "$m" "$tries"
+            if timeout 60 docker pull "${m}/library/hello-world:latest" >/dev/null 2>&1; then
+                picked+=("$m")
+                docker rmi "${m}/library/hello-world:latest" >/dev/null 2>&1
+            fi
+        done <<< "$ranked"
+        _clear_line
+    else
+        while IFS= read -r m; do
+            [ -z "$m" ] && continue
+            picked+=("$m")
+            [ ${#picked[@]} -ge 2 ] && break
+        done <<< "$ranked"
+        WARN "当前环境没有可用的 docker，跳过拉取验证，按响应速度选取"
+    fi
+
+    if [ ${#picked[@]} -eq 0 ]; then
+        WARN "候选源均未通过拉取验证，保持直连"
+        echo ""
+        return 1
+    fi
+
+    if ! mkdir -p "$cfg" 2>/dev/null; then
+        WARN "无法创建配置目录 ${cfg}（权限不足），跳过镜像加速配置"
+        echo ""
+        return 1
+    fi
+    if ! printf '%s\n' "${picked[@]}" > "$mfile" 2>/dev/null; then
+        WARN "写入 ${mfile} 失败，跳过镜像加速配置"
+        echo ""
+        return 1
+    fi
+    INFO "已写入镜像代理 → ${mfile}"
+    sed 's/^/      /' "$mfile" 2>/dev/null
+    echo ""
+    return 0
+}
+
+# ————————————————————————————————————————————————————————————————————————————
+# GitHub 加速站
+# ————————————————————————————————————————————————————————————————————————————
+probe_accel() {
+    local prefix="$1" out code size
+    out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
+        --connect-timeout 8 --max-time 20 \
+        "${prefix}/${_raw_base}/xy_ailg.sh" 2>/dev/null)
+    code="${out%%|*}"
+    size="${out##*|}"
+    [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 100000 ] 2>/dev/null
+}
+
+setup_gh_base() {
+    echo -e "  ${Font}第三步：确定脚本下载源${Font}"
+    if [ $GITHUB_OK -eq 1 ]; then
+        GH_BASE="$_raw_base"
+        GH_PROXY_VALUE="https://"
+        echo -e "  ${Green}✔${Font} GitHub 直连可用，直接下载"
+        echo ""
+        return 0
+    fi
+
+    local a i=0 frames=('|' '/' '-' '\')
+    for a in "${GH_ACCELS[@]}"; do
+        _spin_line "${frames[$((i % 4))]}" "测试 GitHub 加速站：${a}"
+        i=$((i + 1))
+        if probe_accel "$a"; then
+            _clear_line
+            echo -e "  ${Green}✔${Font} 加速站可用：${a}"
+            GH_BASE="${a}/${_raw_base}"
+            GH_PROXY_VALUE="${a}/"
+            echo ""
+            return 0
+        fi
+    done
+    _clear_line
+    WARN "所有 GitHub 加速站均不可用，将回退直连"
+    GH_BASE="$_raw_base"
+    GH_PROXY_VALUE="https://"
+    echo ""
+    return 1
+}
+
+# ————————————————————————————————————————————————————————————————————————————
+# 带进度下载
+# ————————————————————————————————————————————————————————————————————————————
+download_with_progress() {
+    local url="$1" out="$2" label="$3"
+    local total=0
+
+    total=$(curl -sIL --connect-timeout 8 --max-time 15 "$url" 2>/dev/null \
+        | tr -d '\r' | awk 'tolower($1)=="content-length:"{v=$2} END{print v+0}')
+    [ -z "$total" ] && total=0
+
+    : > "$out" 2>/dev/null
+    curl -sL --connect-timeout 15 --max-time 120 --speed-time 20 --speed-limit 5120 \
+        "$url" -o "$out" &
+    local pid=$!
+
+    local cur
+    while kill -0 "$pid" 2>/dev/null; do
+        cur=$(stat -c%s "$out" 2>/dev/null || echo 0)
+        if [ "$total" -gt 0 ] 2>/dev/null; then
+            printf "\r\033[2K  %-13s [ %9s / %9s  %3d%% ]" \
+                "$label" "$(_fmt_size "$cur")" "$(_fmt_size "$total")" $((cur * 100 / total))
+        else
+            printf "\r\033[2K  %-13s [ %9s /   未知   ]" "$label" "$(_fmt_size "$cur")"
+        fi
+        sleep 0.2
+    done
+    wait "$pid"
+    local rc=$?
+    cur=$(stat -c%s "$out" 2>/dev/null || echo 0)
+
+    if [ "$rc" -eq 0 ] && [ "$cur" -gt 0 ]; then
+        if [ "$total" -gt 0 ] 2>/dev/null; then
+            printf "\r\033[2K  %-13s [ %9s / %9s  100%% ]\n" \
+                "$label" "$(_fmt_size "$cur")" "$(_fmt_size "$cur")"
+        else
+            printf "\r\033[2K  %-13s [ %9s ]\n" "$label" "$(_fmt_size "$cur")"
+        fi
+        return 0
+    fi
+    printf "\r\033[2K  %-13s [     下载失败     ]\n" "$label"
+    return 1
+}
+
+# ————————————————————————————————————————————————————————————————————————————
+# 本地模式
+# ————————————————————————————————————————————————————————————————————————————
 SELF_DIR=""
 LOCAL_MODE=0
 # 仅在脚本以真实文件形式存在时才探测本地目录（bash -c "curl ..." 时 BASH_SOURCE 为空）
@@ -243,75 +504,108 @@ if [ $LOCAL_MODE -eq 1 ]; then
     exec bash "${SELF_DIR}/scripts/xy_ailg.sh" "$@"
 fi
 
-# ——— 决定脚本下载源顺序 ———
-# 先实测 GitHub 直连；能通就直接用，不通再询问是否走加速站
-pick_source() {
-    # 用户手动指定，完全尊重，不探测
-    if [ -n "${XY_INSTALL_BASE:-}" ]; then
-        BASE_URLS=("${XY_INSTALL_BASE}" "${_ACCEL_URLS[@]}" "${_raw_base}")
-        INFO "使用指定的下载源：${XY_INSTALL_BASE}"
-        export GBOX_GH_DIRECT=0
-        return
-    fi
+# ————————————————————————————————————————————————————————————————————————————
+# 主流程
+# ————————————————————————————————————————————————————————————————————————————
 
-    INFO "正在检测 GitHub 直连（实测下载脚本，最多约 45 秒）……"
-    if probe_http "$_gh_probe"; then
-        INFO "GitHub 直连可用，跳过加速站"
-        BASE_URLS=("${_raw_base}" "${_ACCEL_URLS[@]}")
-        export GBOX_GH_DIRECT=1
-        return
-    fi
-
-    WARN "GitHub 直连不可用"
-    local ans=""
-    if [ -t 0 ]; then
-        read -erp "$(printf '%b' "${Green}是否启用 GitHub 加速站下载脚本？[Y/n]${Font} ")" ans
+# 手动指定下载源时，跳过全部网络探测
+if [ -n "${XY_INSTALL_BASE:-}" ]; then
+    INFO "使用指定的下载源：${XY_INSTALL_BASE}"
+    GH_BASE="${XY_INSTALL_BASE}"
+    GH_PROXY_VALUE="https://"
+    DOCKER_HUB_OK=1
+    GITHUB_OK=1
+else
+    net_check
+    if [ "${GBOX_NO_ACCEL:-}" = "1" ]; then
+        WARN "已设置 GBOX_NO_ACCEL=1，跳过全部加速配置，强制直连"
+        GH_BASE="$_raw_base"
+        GH_PROXY_VALUE="https://"
         echo ""
     else
-        # 非交互时也接受输入，3 秒内无输入则默认启用加速
-        read -t 3 ans 2>/dev/null || true
+        if [ $DOCKER_HUB_OK -eq 0 ]; then
+            setup_docker_mirrors
+        else
+            echo -e "${INFO} Docker Hub 直连可用，跳过镜像加速配置"
+            echo ""
+        fi
+        setup_gh_base
     fi
-    [ -z "$ans" ] && ans="Y"
+fi
 
-    if [[ "$ans" == [Nn] ]]; then
-        WARN "按直连优先尝试；失败会自动回退到加速站"
-        BASE_URLS=("${_raw_base}" "${_ACCEL_URLS[@]}")
-    else
-        INFO "已启用 GitHub 加速站"
-        BASE_URLS=("${_ACCEL_URLS[@]}" "${_raw_base}")
-    fi
-    export GBOX_GH_DIRECT=0
+# 下载全部脚本，失败自动换源
+BASE_URLS=()
+[ -n "$GH_BASE" ] && BASE_URLS+=("$GH_BASE")
+for a in "${GH_ACCELS[@]}"; do
+    [ "${a}/${_raw_base}" = "$GH_BASE" ] || BASE_URLS+=("${a}/${_raw_base}")
+done
+[ "$_raw_base" = "$GH_BASE" ] || BASE_URLS+=("$_raw_base")
+
+echo -e "${INFO} 第四步：下载脚本"
+echo ""
+
+PREFERRED_BASE=""
+fetch_one() {
+    local file="$1" url base ok=1
+    local urls=()
+    [ -n "$PREFERRED_BASE" ] && urls+=("$PREFERRED_BASE")
+    for base in "${BASE_URLS[@]}"; do
+        [ "$base" = "$PREFERRED_BASE" ] || urls+=("$base")
+    done
+
+    for base in "${urls[@]}"; do
+        url="${base}/${file}"
+        if download_with_progress "$url" "${GBOX_TMP}/${file}" "$file"; then
+            # 移除 UTF-8 BOM
+            sed -i '1s/^\xEF\xBB\xBF//' "${GBOX_TMP}/${file}" 2>/dev/null
+            case "$file" in
+                "xy_ailg.sh")  grep -q "fuck_docker"    "${GBOX_TMP}/${file}" && ok=0 ;;
+                "xy_utils.sh") grep -q "setup_colors"   "${GBOX_TMP}/${file}" && ok=0 ;;
+                "xy_sync.sh")  grep -q "xy_emby_sync"   "${GBOX_TMP}/${file}" && ok=0 ;;
+            esac
+            if [ $ok -eq 0 ]; then
+                PREFERRED_BASE="$base"
+                return 0
+            fi
+            WARN "${file} 内容校验未通过，换源重试"
+            rm -f "${GBOX_TMP}/${file}"
+        else
+            WARN "${base} 拉取失败，换源重试"
+        fi
+    done
+    return 1
 }
 
-pick_source
-
-# 下载所有脚本
-INFO "正在初始化，请稍后..."
+download_success=0
+utils_success=0
+sync_success=0
 for file in "${SCRIPT_FILES[@]}"; do
-    if download_file "$file"; then
+    if fetch_one "$file"; then
         case "$file" in
-            "xy_ailg.sh") download_success=1 ;;
+            "xy_ailg.sh")  download_success=1 ;;
             "xy_utils.sh") utils_success=1 ;;
-            "xy_sync.sh") sync_success=1 ;;
+            "xy_sync.sh")  sync_success=1 ;;
         esac
     fi
 done
+echo ""
 
 if [ $download_success -eq 1 ] && [ $utils_success -eq 1 ] && [ $sync_success -eq 1 ]; then
-    # 添加执行权限
-    
-    chmod +x ${GBOX_TMP}/xy_ailg.sh
-    chmod +x ${GBOX_TMP}/xy_utils.sh
-    chmod +x ${GBOX_TMP}/xy_sync.sh
-    
-    # 执行主脚本
-    INFO "初始化完成..."
-    bash ${GBOX_TMP}/xy_ailg.sh "$@"
-    
+    chmod +x "${GBOX_TMP}"/xy_ailg.sh "${GBOX_TMP}"/xy_utils.sh "${GBOX_TMP}"/xy_sync.sh 2>/dev/null
+
+    # 把网络结论交给主脚本，避免它开机再探测一遍
+    export GBOX_NET_READY=1
+    export GBOX_GH_DIRECT=$GITHUB_OK
+    export skip_choose_mirror="Y"
+    export gh_proxy="$GH_PROXY_VALUE"
+
+    echo -e "${INFO} 第五步：启动主程序"
+    echo ""
+    bash "${GBOX_TMP}/xy_ailg.sh" "$@"
 else
-    ERROR "脚本下载失败,请检查网络连接后重试!"
-    [ $download_success -eq 0 ] && ERROR "主脚本下载失败"
-    [ $utils_success -eq 0 ] && ERROR "工具脚本下载失败"
-    [ $sync_success -eq 0 ] && ERROR "同步脚本下载失败"
+    ERROR "脚本下载失败，请检查网络连接后重试！"
+    [ $download_success -eq 0 ] && ERROR "主脚本 xy_ailg.sh 下载失败"
+    [ $utils_success -eq 0 ]    && ERROR "工具脚本 xy_utils.sh 下载失败"
+    [ $sync_success -eq 0 ]     && ERROR "同步脚本 xy_sync.sh 下载失败"
     exit 1
-fi 
+fi
