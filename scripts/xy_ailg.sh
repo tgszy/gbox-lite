@@ -52,6 +52,27 @@ _expand_save_g() {
     printf '%s\n' "$2" > "$meta" 2>/dev/null || WARN "扩容记录写入 ${meta} 失败（不影响本次扩容）"
 }
 
+# 探测远端镜像体积（字节）。
+# 上游用 curl --max-time 10 抓 Content-Length，但 115 分享首次取直链实测要 8~14 秒，
+# 一旦踩到超时就拿到空值，被后面的判断当成"文件不存在"直接退出。
+# 这里把超时放宽到 60 秒并重试，失败时返回非 0 由调用方决定兜底方式。
+probe_remote_size() {
+    local url="$1" tries="${2:-3}" out="" i
+    for i in $(seq 1 "$tries"); do
+        out=$(curl -sL -D - -o /dev/null --connect-timeout 10 --max-time 60 "$url" 2>/dev/null \
+            | grep -i "^Content-Length" | cut -d' ' -f2 | tail -n 1 | tr -d '\r')
+        case "$out" in
+            ''|*[!0-9]*) out="" ;;
+        esac
+        if [ -n "$out" ] && [ "$out" -gt 100000 ]; then
+            printf '%s' "$out"
+            return 0
+        fi
+        [ "$i" -lt "$tries" ] && sleep 3
+    done
+    return 1
+}
+
 # 展示当前状态并询问扩容量，结果写入全局 expand_size
 ask_expand_amount() {
     local img="$1" def="${2:-50}"
@@ -514,17 +535,38 @@ function user_emby_fast() {
     fi
 
     start_time=$(date +%s)
-    for i in {1..5}; do
-        if [[ $ok_115 =~ ^[Yy]$ ]]; then
-            remote_size=$(curl -sL -D - -o /dev/null --max-time 10 "$docker_addr/d/ailg_jf/115/${down_path}/$emby_ailg" | grep "Content-Length" | cut -d' ' -f2 | tail -n 1 | tr -d '\r')
-            remote_config_size=$(curl -sL -D - -o /dev/null --max-time 10 "$docker_addr/d/ailg_jf/115/${down_path}/$emby_ailg_config" | grep "Content-Length" | cut -d' ' -f2 | tail -n 1 | tr -d '\r')
-        else
-            remote_size=$(curl -sL -D - -o /dev/null --max-time 10 "$docker_addr/d/ailg_jf/${down_path}/$emby_ailg" | grep "Content-Length" | cut -d' ' -f2 | tail -n 1 | tr -d '\r')
-            remote_config_size=$(curl -sL -D - -o /dev/null --max-time 10 "$docker_addr/d/ailg_jf/${down_path}/$emby_ailg_config" | grep "Content-Length" | cut -d' ' -f2 | tail -n 1 | tr -d '\r')
+    local media_url config_url local_bytes
+    if [[ $ok_115 =~ ^[Yy]$ ]]; then
+        media_url="$docker_addr/d/ailg_jf/115/${down_path}/$emby_ailg"
+        config_url="$docker_addr/d/ailg_jf/115/${down_path}/$emby_ailg_config"
+    else
+        media_url="$docker_addr/d/ailg_jf/${down_path}/$emby_ailg"
+        config_url="$docker_addr/d/ailg_jf/${down_path}/$emby_ailg_config"
+    fi
+
+    remote_size=$(probe_remote_size "$media_url") || remote_size=""
+    remote_config_size=$(probe_remote_size "$config_url") || remote_config_size=""
+    [ -n "$remote_size" ] && INFO "远端媒体库镜像：${remote_size} 字节"
+    [ -n "$remote_config_size" ] && INFO "远端 config 镜像：${remote_config_size} 字节"
+
+    # fork 加固：远端探测失败时，只要本地镜像还在就不阻断流程。
+    # 原版这里直接 exit，会让"扩容"在断网/风控一秒钟的情况下彻底卡死。
+    if [ -z "$remote_size" ] && [ -f "$image_dir/$emby_img" ]; then
+        local_bytes=$(du -b "$image_dir/$emby_img" 2>/dev/null | cut -f1)
+        if [ "${local_bytes:-0}" -gt 100000 ]; then
+            WARN "远端媒体库镜像大小获取失败，但本地镜像已存在，跳过下载继续"
+            remote_size=$local_bytes
         fi
-        [[ -n $remote_size ]] && echo -e "remotesize is：${remote_size}" && [[ -n $remote_config_size ]] && echo -e "remote_config_size is：${remote_config_size}" && break
-    done
-    if [[ $remote_size -lt 100000 ]] || [[ $remote_config_size -lt 100000 ]]; then
+    fi
+    if [ -z "$remote_config_size" ] && [ -f "$image_dir_config/$emby_img_config" ]; then
+        local_bytes=$(du -b "$image_dir_config/$emby_img_config" 2>/dev/null | cut -f1)
+        if [ "${local_bytes:-0}" -gt 100000 ]; then
+            WARN "远端 config 镜像大小获取失败，但本地镜像已存在，跳过下载继续"
+            remote_config_size=$local_bytes
+        fi
+    fi
+
+    if [ -z "$remote_size" ] || [ -z "$remote_config_size" ] || [ "$remote_size" -lt 100000 ] || [ "$remote_config_size" -lt 100000 ]; then
         ERROR "获取文件大小失败，请检查网络后重新运行脚本！"
         echo -e "${Yellow}排障步骤：\n1、检查5678打开alist能否正常播放（排除token失效和风控！）"
         echo -e "${Yellow}2、检查alist配置目录的docker_address.txt是否正确指向你的alist访问地址，\n   应为宿主机+5678端口，示例：http://192.168.2.3:5678"
