@@ -78,7 +78,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/tgszy/gbox-lite/main/ins
 ```
 第一步  检测本地网络      Docker Hub 与 GitHub 并行探测，带转轮和已用秒数
 第二步  Docker 镜像源      Hub 不通时并行测 10 个源，前 2 名做真实拉取验证后写入
-第三步  GitHub 加速站      直连不通时依次实测 ghfast.top / tvv.tw / github.tbedu.top
+第三步  GitHub 加速站      直连不通时并行实测 ghfast.top / tvv.tw / github.tbedu.top，用最快的那个
 第四步  下载三个脚本       逐文件显示 [已下载 / 总大小 百分比]
 第五步  启动主程序        网络结论直接传进去，不再重复探测一遍
 ```

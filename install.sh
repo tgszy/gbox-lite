@@ -420,11 +420,13 @@ setup_docker_mirrors() {
 # ————————————————————————————————————————————————————————————————————————————
 # GitHub 加速站
 # ————————————————————————————————————————————————————————————————————————————
+# 单站探测：下载一次 xy_ailg.sh，HTTP 200 且大于 50KB 才算通过
+# 超时给到 20s——加速站首次回源要现拉 GitHub，15s 内经常拉不完，会被误判成不可用
 probe_accel() {
     local prefix="$1" out code size try=1
     while [ $try -le 2 ]; do
         out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
-            --connect-timeout 6 --max-time 15 \
+            --connect-timeout 8 --max-time 20 \
             "${prefix}/${_raw_base}/xy_ailg.sh" 2>/dev/null)
         code="${out%%|*}"
         size="${out##*|}"
@@ -434,6 +436,11 @@ probe_accel() {
         try=$((try + 1))
     done
     return 1
+}
+
+# 加速站缓存：上次探测可用的站记下来，下次优先直接试它，省掉 30-40 秒全量探测
+_accel_cache_file() {
+    printf '%s/gh_accel.txt' "$(detect_config_dir)"
 }
 
 setup_gh_base() {
@@ -446,27 +453,85 @@ setup_gh_base() {
         return 0
     fi
 
-    local a i=0 frames=('|' '/' '-' '\')
-    for a in "${GH_ACCELS[@]}"; do
-        _spin_line "${frames[$((i % 4))]}" "测试 GitHub 加速站：${a}"
-        i=$((i + 1))
-        if probe_accel "$a"; then
+    local cfile cached
+    cfile=$(_accel_cache_file)
+    if [ -s "$cfile" ]; then
+        cached=$(head -n1 "$cfile" 2>/dev/null | tr -d '\r')
+        if [ -n "$cached" ]; then
+            _spin_line '|' "复用上次记录的加速站：${cached}"
+            if probe_accel "$cached"; then
+                _clear_line
+                echo -e "  ${Green}✔${Font} 加速站可用：${cached}（上次记录的）"
+                GH_BASE="${cached}/${_raw_base}"
+                GH_PROXY_VALUE="${cached}/"
+                echo ""
+                return 0
+            fi
             _clear_line
-            echo -e "  ${Green}✔${Font} 加速站可用：${a}"
-            GH_BASE="${a}/${_raw_base}"
-            GH_PROXY_VALUE="${a}/"
-            echo ""
-            return 0
+            WARN "上次记录的加速站 ${cached} 本次不可用，重新并行探测"
         fi
-    done
-    _clear_line
-    WARN "所有 GitHub 加速站均不可用，将回退直连"
-    GH_BASE="$_raw_base"
-    GH_PROXY_VALUE="https://"
-    echo ""
-    return 1
-}
+    fi
 
+    # 三个站并行探测，避免串行累加成 90 秒
+    local tmpd="${GBOX_TMP}/.gbx_accel_$$"
+    rm -rf "$tmpd"
+    mkdir -p "$tmpd"
+    local pids=() a
+    for a in "${GH_ACCELS[@]}"; do
+        (
+            local t rest code size
+            t=$(curl -s -o /dev/null -w '%{time_total}|%{http_code}|%{size_download}' \
+                --connect-timeout 8 --max-time 20 \
+                "${a}/${_raw_base}/xy_ailg.sh" 2>/dev/null)
+            code="${t#*|}"
+            size="${code##*|}"
+            code="${code%%|*}"
+            [ "$code" = "200" ] || exit 1
+            [ -n "$size" ] && [ "$size" -gt 50000 ] 2>/dev/null || exit 1
+            printf '%s %s\n' "${t%%|*}" "$a" > "${tmpd}/$(printf '%s' "$a" | tr '/.:' '___')"
+        ) &
+        pids+=($!)
+    done
+
+    local start=$SECONDS i=0 frames=('|' '/' '-' '\')
+    while :; do
+        local running=0 p
+        for p in "${pids[@]}"; do
+            kill -0 "$p" 2>/dev/null && running=$((running + 1))
+        done
+        [ $running -eq 0 ] && break
+        _spin_line "${frames[$((i % 4))]}" "并行测试 GitHub 加速站…… 剩余 ${running} 个（已用 $((SECONDS - start))s）"
+        i=$((i + 1))
+        sleep 0.2
+    done
+    wait 2>/dev/null
+    _clear_line
+
+    local ranked best extra
+    ranked=$(cat "${tmpd}"/* 2>/dev/null | sort -n | awk '{print $2}')
+    rm -rf "$tmpd"
+
+    if [ -z "$ranked" ]; then
+        WARN "加速站探测全部未通过，但仍会逐个尝试（不再直接放弃）"
+        GH_BASE="${GH_ACCELS[0]}/${_raw_base}"
+        GH_PROXY_VALUE="${GH_ACCELS[0]}/"
+        echo ""
+        return 1
+    fi
+
+    best=$(printf '%s\n' "$ranked" | head -n1)
+    echo -e "  ${Green}✔${Font} 加速站可用：${best}"
+    extra=$(printf '%s\n' "$ranked" | tail -n +2 | tr '\n' ' ')
+    [ -n "$extra" ] && echo -e "     备选：${extra% }"
+    GH_BASE="${best}/${_raw_base}"
+    GH_PROXY_VALUE="${best}/"
+
+    if printf '%s\n' "$best" > "$cfile" 2>/dev/null; then
+        echo -e "     已记录到 ${cfile}"
+    fi
+    echo ""
+    return 0
+}
 # ————————————————————————————————————————————————————————————————————————————
 # 带进度下载
 # ————————————————————————————————————————————————————————————————————————————
