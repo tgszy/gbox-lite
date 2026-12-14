@@ -17,6 +17,9 @@
 3. **输入容错**。允许省略 `http://`（自动补全），末尾斜杠自动去掉，格式不对原地重问，直接回车视为跳过。
 4. **保存前先验证**。用 `check_lan_proxy` 走该代理拉一次 `data.xiaoya.pro/version.txt`，不通时提示「也可能只是源本身慢」，由用户决定是否仍然保存。
 5. **非交互保护**。`[ ! -t 0 ]` 时直接返回，避免管道方式安装时卡在询问上。
+6. **地址输入不用 readline**。`read -e -p` 的提示串在窄终端（手机 SSH）会被 readline 重绘打乱，代理地址会插进提示文字中间，改成先 `echo` 提示再 `read -r`。
+
+真机验证（飞牛 fnOS，v2raya 20171）：容器启动日志出现 `YoutubeService: use http proxy: 192.168.0.111 20171`，说明 proxy.txt 已被读取；随后 `IndexService: xiaoya index file local: 0.59.89 remote: 0.59.91` → `download` → `updated`，**0.88 秒完成**。此前同样的更新要空转 11~16 分钟后失败回滚。
 
 ## v0.1.6
 

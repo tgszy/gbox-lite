@@ -2538,7 +2538,8 @@ ask_proxy_config() {
     fi
 
     while true; do
-        read -erp "$(INFO "代理地址（如 http://192.168.1.100:7890）: ")" proxy_url
+        echo -e "$(INFO "代理地址（如 http://192.168.1.100:7890）")"
+        read -r proxy_url
         proxy_url=$(echo "$proxy_url" | tr -d ' \r\n')
         if [ -z "$proxy_url" ]; then
             INFO "未输入，跳过"

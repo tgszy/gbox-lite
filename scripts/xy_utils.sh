@@ -690,7 +690,7 @@ update_ailg() {
     fi
     
     for i in {1..3}; do
-        remote_sha=$(curl -sSLf --max-time 20 ${AILG_BASE}/ailg_sha_remote.txt | grep -E "${update_img}" | awk '{print $2}')
+        remote_sha=$(curl -sSLf --max-time 12 ${AILG_BASE}/ailg_sha_remote.txt 2>/dev/null | grep -E "${update_img}" | awk '{print $2}')
         [ -n "${remote_sha}" ] && break
     done
     echo "remote_sha: $remote_sha"
@@ -701,7 +701,7 @@ update_ailg() {
         local img_name=$(echo "${update_img}" | cut -d'/' -f2 | cut -d':' -f1)
         local tag=$(echo "${update_img}" | cut -d'/' -f2 | cut -d':' -f2)
         for i in {1..3}; do
-            remote_sha=$(curl -s -m 20 "https://hub.docker.com/v2/repositories/${org_name}/${img_name}/tags/${tag}" | grep -oE '[0-9a-f]{64}' | tail -1)
+            remote_sha=$(curl -s -m 12 "https://hub.docker.com/v2/repositories/${org_name}/${img_name}/tags/${tag}" 2>/dev/null | grep -oE '[0-9a-f]{64}' | tail -1)
             [ -n "${remote_sha}" ] && break
         done
     fi
