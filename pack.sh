@@ -40,6 +40,6 @@ echo "校验："
 tar tzf "$OUT" | head -20
 echo
 echo "发布步骤："
-echo "  1. 改 install.sh 第 24 行 GH_OWNER 为你的 GitHub 用户名"
+echo "  1. 确认 install.sh 第 24 行 GH_OWNER 指向你的 GitHub 账号（当前 tgszy）"
 echo "  2. git add . && git commit -m 'release v${VERSION}' && git push"
 echo "  3. 在 GitHub Release 里上传 $OUT"

@@ -20,21 +20,21 @@
 
 ## 二、安装方式
 
-### 方式 A：一行命令（需要先发布到 GitHub）
+### 方式 A：一行命令
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/CHANGE_ME/gbox-lite/main/install.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/tgszy/gbox-lite/main/install.sh)"
 ```
 
-发布前必须改 `install.sh` 第 24 行：
+仓库地址配在 `install.sh` 第 24–26 行，当前已是 `tgszy/gbox-lite`，直接可用：
 
 ```bash
-GH_OWNER="${GH_OWNER:-CHANGE_ME}"      # ← 换成你的 GitHub 用户名
+GH_OWNER="${GH_OWNER:-tgszy}"          # ← fork 到别的账号时改这行
 GH_REPO="${GH_REPO:-gbox-lite}"
 GH_BRANCH="${GH_BRANCH:-main}"
 ```
 
-改完 `push` 上去就能用。直连 GitHub 不通时，`install.sh` 会依次自动尝试：
+直连 GitHub 不通时，`install.sh` 会依次自动尝试：
 
 1. `https://raw.githubusercontent.com/...`（直连）
 2. `https://ghfast.top/https://raw.githubusercontent.com/...`
@@ -132,7 +132,7 @@ X、卸载/扩容/挂载 等周边功能
 | `AILG_BASE` | `https://ailg.ggbond.org` | 上游资源源。镜像、`mount_ailg`、`runlike`、`share_resources.sh`、`GB_version` 都从这里拉 |
 | `GBOX_TMP` | `${TMPDIR:-/tmp}` | 运行时临时目录。**不能含空格**，会启动即报错 |
 | `XY_INSTALL_BASE` | GitHub raw | `install.sh` 的脚本下载源 |
-| `GH_OWNER` / `GH_REPO` / `GH_BRANCH` | `CHANGE_ME` / `gbox-lite` / `main` | 仓库位置 |
+| `GH_OWNER` / `GH_REPO` / `GH_BRANCH` | `tgszy` / `gbox-lite` / `main` | 仓库位置，fork 后改这三项 |
 
 正确写法（写在 `sudo` 后面，否则会被 sudo 清掉）：
 

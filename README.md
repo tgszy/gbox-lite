@@ -58,10 +58,10 @@
 ### 方式一：一键安装（推荐）
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/CHANGE_ME/gbox-lite/main/install.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/tgszy/gbox-lite/main/install.sh)"
 ```
 
-> 把 `CHANGE_ME` 换成你自己的 GitHub 用户名。这个仓库发布前需要先改 `install.sh` 第 24 行的 `GH_OWNER`。
+> 仓库地址已配好在 `install.sh` 第 24–26 行（`GH_OWNER` / `GH_REPO` / `GH_BRANCH`），当前指向 `tgszy/gbox-lite`。如果你 fork 到别的账号，改这三行即可。
 
 国内直连 GitHub 慢时，`install.sh` 会自动依次尝试 `ghfast.top`、`github.tbedu.top` 两个加速站。
 
@@ -112,7 +112,7 @@ gbox-lite/
 | `AILG_BASE` | `https://ailg.ggbond.org` | **上游资源基址**：镜像 img、`mount_ailg`、`runlike`、`share_resources.sh`、`GB_version` 全部从这里拉 |
 | `GBOX_TMP` | `${TMPDIR:-/tmp}` | 脚本运行时临时目录。路径不能含空格 |
 | `XY_INSTALL_BASE` | GitHub raw 地址 | `install.sh` 的脚本下载源，可指向自建反代 |
-| `GH_OWNER` / `GH_REPO` / `GH_BRANCH` | `CHANGE_ME` / `gbox-lite` / `main` | 发布时配置 GitHub 仓库位置 |
+| `GH_OWNER` / `GH_REPO` / `GH_BRANCH` | `tgszy` / `gbox-lite` / `main` | 仓库位置，已对应本仓库，fork 后改这三项 |
 
 示例：
 
