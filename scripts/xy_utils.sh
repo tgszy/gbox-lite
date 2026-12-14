@@ -2073,7 +2073,11 @@ setup_gh_proxy() {
 
     # 1) 环境变量手动指定优先
     if [ -n "${gh_proxy}" ]; then
-        INFO "GitHub加速站（手动指定）: ${gh_proxy}"
+        if [ "$gh_proxy" = "https://" ]; then
+            INFO "GitHub 加速站：无需加速（直连模式）"
+        else
+            INFO "GitHub加速站（手动指定）: ${gh_proxy}"
+        fi
         return 0
     fi
 

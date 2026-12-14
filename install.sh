@@ -177,9 +177,9 @@ _clear_line() {
 # Docker Hub：401 是未认证的正常响应，同样代表可达
 probe_dockerhub() {
     local try=1 code
-    while [ $try -le 3 ]; do
+    while [ $try -le 2 ]; do
         code=$(curl -s -o /dev/null -w '%{http_code}' \
-            --connect-timeout 8 --max-time 12 \
+            --connect-timeout 5 --max-time 9 \
             "https://registry-1.docker.io/v2/" 2>/dev/null)
         case "$code" in
             200|401) return 0 ;;
@@ -192,15 +192,20 @@ probe_dockerhub() {
 # GitHub：15 秒内把真实脚本拉到 >100KB 才算通，3 次里至少 2 次达标
 # 只认 200；301/302 常是被劫持或运营商插页
 probe_github() {
-    local try=1 ok=0 out code size
+    local try=1 ok=0 bad=0 out code size
     while [ $try -le 3 ]; do
         out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
-            --connect-timeout 8 --max-time 15 "$_gh_probe" 2>/dev/null)
+            --connect-timeout 6 --max-time 12 "$_gh_probe" 2>/dev/null)
         code="${out%%|*}"
         size="${out##*|}"
         if [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 100000 ] 2>/dev/null; then
             ok=$((ok + 1))
-            [ $ok -ge 2 ] && return 0
+            bad=0
+            [ $ok -ge 2 ] && return 0      # 两连成 → 直连稳定，立即返回
+        else
+            ok=0
+            bad=$((bad + 1))
+            [ $bad -ge 2 ] && return 1     # 两连败 → 判死，不再耗第三次
         fi
         try=$((try + 1))
     done
@@ -400,13 +405,19 @@ setup_docker_mirrors() {
 # GitHub 加速站
 # ————————————————————————————————————————————————————————————————————————————
 probe_accel() {
-    local prefix="$1" out code size
-    out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
-        --connect-timeout 8 --max-time 20 \
-        "${prefix}/${_raw_base}/xy_ailg.sh" 2>/dev/null)
-    code="${out%%|*}"
-    size="${out##*|}"
-    [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 100000 ] 2>/dev/null
+    local prefix="$1" out code size try=1
+    while [ $try -le 2 ]; do
+        out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
+            --connect-timeout 6 --max-time 15 \
+            "${prefix}/${_raw_base}/xy_ailg.sh" 2>/dev/null)
+        code="${out%%|*}"
+        size="${out##*|}"
+        if [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 50000 ] 2>/dev/null; then
+            return 0
+        fi
+        try=$((try + 1))
+    done
+    return 1
 }
 
 setup_gh_base() {
@@ -593,6 +604,14 @@ echo ""
 if [ $download_success -eq 1 ] && [ $utils_success -eq 1 ] && [ $sync_success -eq 1 ]; then
     chmod +x "${GBOX_TMP}"/xy_ailg.sh "${GBOX_TMP}"/xy_utils.sh "${GBOX_TMP}"/xy_sync.sh 2>/dev/null
 
+    # 主脚本完整性自检：确认下载到的 xy_ailg.sh 带 v0.1.1+ 的短路逻辑
+    # raw.githubusercontent 有 CDN 缓存，偶尔会下发旧版，这里提前告知而不是静默重复探测
+    if grep -q 'GBOX_NET_READY' "${GBOX_TMP}/xy_ailg.sh" 2>/dev/null; then
+        :
+    else
+        WARN "下载到的主脚本为旧版（缺少网络检测短路），本次会再探测一遍网络"
+    fi
+
     # 把网络结论交给主脚本，避免它开机再探测一遍
     export GBOX_NET_READY=1
     export GBOX_GH_DIRECT=$GITHUB_OK
@@ -601,6 +620,11 @@ if [ $download_success -eq 1 ] && [ $utils_success -eq 1 ] && [ $sync_success -e
 
     echo -e "${INFO} 第五步：启动主程序"
     echo ""
+    # 行内变量前缀再传一遍：即使上层 export 因 sudo/子 shell 丢失也能生效
+    GBOX_NET_READY=1 \
+    GBOX_GH_DIRECT=$GITHUB_OK \
+    skip_choose_mirror="Y" \
+    gh_proxy="$GH_PROXY_VALUE" \
     bash "${GBOX_TMP}/xy_ailg.sh" "$@"
 else
     ERROR "脚本下载失败，请检查网络连接后重试！"
