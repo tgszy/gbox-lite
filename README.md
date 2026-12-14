@@ -20,10 +20,10 @@
 | Emby 速装版本 | 4.8.10.0 / 4.9.0.38 多版本 | 只留 **4.9.0.38**，分「115 完整版」与「115 Lite 版」 |
 | 周边菜单 | 12 项 | **11 项**（删掉「常用镜像下载」死代码） |
 | 网络请求 | 多处无超时，慢网会静默卡死 | **全部加超时上限**；大文件按传输速率判定，不按总时长 |
-| GitHub 加速 | `setup_gh_proxy` 是死代码，从未被调用 | **重写并接线**：环境变量 → 本地缓存 → 自动测速三级优先 |
+| GitHub 加速 | `setup_gh_proxy` 是死代码，从未被调用 | **重写并接线**，且把整条网络准备前移到安装器：一次探测 → 配镜像源 → 定加速站 → 带进度下载 → 启动主程序 |
 | 临时文件 | 硬编码 `/tmp`，多实例互踩 | 统一走 `GBOX_TMP`（默认仍是 `/tmp`），并给容器配置文件加 PID 后缀 |
 
-脚本总行数从 8565 降到 7026。
+脚本总行数从 8565 降到 7649（`install.sh` 从一条 curl 变成五步流程，主脚本和工具库因裁剪净减少约 900 行）。
 
 ---
 
@@ -55,17 +55,39 @@
 
 ## 快速开始
 
-### 方式一：一键安装（推荐）
+### 方式一：一键安装（国内推荐，带 GitHub 加速）
+
+```bash
+bash -c "$(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/tgszy/gbox-lite/main/install.sh)"
+```
+
+这一条就是完整安装：进来先测网络、配好 Docker 镜像源和 GitHub 加速站，再下载三个脚本并启动主菜单。国内网络直接用它，不要用裸直连那条。
+
+### 方式二：直连安装（海外或已有代理）
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/tgszy/gbox-lite/main/install.sh)"
 ```
 
-> 仓库地址已配好在 `install.sh` 第 24–26 行（`GH_OWNER` / `GH_REPO` / `GH_BRANCH`），当前指向 `tgszy/gbox-lite`。如果你 fork 到别的账号，改这三行即可。
+能直连 GitHub 和 Docker Hub 时这条更干净，脚本检测到两项都通就会跳过全部加速配置。
 
-国内直连 GitHub 慢时，`install.sh` 会自动依次尝试 `ghfast.top`、`github.tbedu.top` 两个加速站。
+> 仓库地址已配好在 `install.sh` 第 24–26 行（`GH_OWNER` / `GH_REPO` / `GH_BRANCH`），当前指向 `tgszy/gbox-lite`。fork 到别的账号改这三行即可。
 
-### 方式二：解压即用（不联网下载脚本）
+### 运行起来会看到什么
+
+```
+第一步  检测本地网络      Docker Hub 与 GitHub 并行探测，带转轮和已用秒数
+第二步  Docker 镜像源      Hub 不通时并行测 10 个源，前 2 名做真实拉取验证后写入
+第三步  GitHub 加速站      直连不通时依次实测 ghfast.top / tvv.tw / github.tbedu.top
+第四步  下载三个脚本       逐文件显示 [已下载 / 总大小 百分比]
+第五步  启动主程序        网络结论直接传进去，不再重复探测一遍
+```
+
+- 全程自动，不再反复问 `[Y/n]`。
+- 检测结论会记忆到配置目录（`docker_mirrors.txt` / `gh_proxy.txt`），下次运行直接复用。
+- 唯一需要手动干预的情况：脚本报「当前不是交互式终端」。那是因为你用管道或 `nohup` 跑的，需要 SSH 登录后直接执行。
+
+### 方式三：解压即用（不联网下载脚本）
 
 ```bash
 tar xzf gbox-lite.tar.gz
@@ -75,14 +97,14 @@ sudo bash install.sh
 
 `install.sh` 检测到同目录存在 `scripts/` 时会跳过下载，直接执行本地脚本。
 
-### 方式三：只用主脚本
+### 方式四：只用主脚本
 
 ```bash
 cd gbox-lite/scripts
 sudo bash xy_ailg.sh
 ```
 
-主脚本通过 `source "$(dirname "$0")/"` 加载同目录的 `xy_utils.sh`、`xy_sync.sh`，三个文件必须放在一起。
+主脚本通过 `source "$(dirname "$0")/"` 加载同目录的 `xy_utils.sh`、`xy_sync.sh`，三个文件必须放在一起。单独跑主脚本时网络探测由它自己做，行为和原版一致。
 
 详细步骤、交互说明、常见问题见 [INSTALL.md](INSTALL.md)。
 
@@ -92,10 +114,10 @@ sudo bash xy_ailg.sh
 
 ```
 gbox-lite/
-├── install.sh              # 一键入口：下载脚本 → 执行主脚本（含本地模式）
+├── install.sh              # 一键入口：网络检测 → 加速配置 → 下载脚本 → 执行主脚本（含本地模式，668 行）
 ├── scripts/
-│   ├── xy_ailg.sh          # 主脚本：菜单、安装编排、周边功能（3338 行）
-│   ├── xy_utils.sh         # 工具库：环境检测、镜像加速、loop、代理（2890 行）
+│   ├── xy_ailg.sh          # 主脚本：菜单、安装编排、周边功能（3412 行）
+│   ├── xy_utils.sh         # 工具库：环境检测、镜像加速、loop、代理（2991 行）
 │   └── xy_sync.sh          # 小雅 Emby 数据同步（578 行）
 ├── INSTALL.md              # 一键脚本使用说明
 ├── CHANGELOG.md
@@ -113,6 +135,8 @@ gbox-lite/
 | `GBOX_TMP` | `${TMPDIR:-/tmp}` | 脚本运行时临时目录。路径不能含空格 |
 | `XY_INSTALL_BASE` | GitHub raw 地址 | `install.sh` 的脚本下载源，可指向自建反代 |
 | `GH_OWNER` / `GH_REPO` / `GH_BRANCH` | `tgszy` / `gbox-lite` / `main` | 仓库位置，已对应本仓库，fork 后改这三项 |
+| `GBOX_NO_ACCEL` | 空 | 设为 `1` 则跳过全部加速配置，强制直连 |
+| `GBOX_ALLOW_NONTTY` | 空 | 设为 `1` 允许在非交互终端跑主菜单（配合 `bash xy_ailg.sh g-box` 这类子命令） |
 
 示例：
 

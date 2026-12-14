@@ -22,6 +22,14 @@
 
 ### 方式 A：一行命令
 
+国内网络用这条（带 GitHub 加速，推荐）：
+
+```bash
+bash -c "$(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/tgszy/gbox-lite/main/install.sh)"
+```
+
+能直连 GitHub 用这条（更干净，脚本会自动跳过加速配置）：
+
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/tgszy/gbox-lite/main/install.sh)"
 ```
@@ -34,13 +42,13 @@ GH_REPO="${GH_REPO:-gbox-lite}"
 GH_BRANCH="${GH_BRANCH:-main}"
 ```
 
-直连 GitHub 不通时，`install.sh` 会依次自动尝试：
+`install.sh` 启动后会先做一次网络探测（Docker Hub 与 GitHub 并行，通常 15–25 秒），再决定下载源：
 
-1. `https://raw.githubusercontent.com/...`（直连）
-2. `https://ghfast.top/https://raw.githubusercontent.com/...`
-3. `https://github.tbedu.top/https://raw.githubusercontent.com/...`
+1. 直连可用 → 直接下，不配置任何加速
+2. 直连不通 → 依次实测 `ghfast.top` / `tvv.tw` / `github.tbedu.top`，命中即用
+3. 加速站全挂 → 退回裸直连，并在下载失败后自动换下一个源
 
-三个都失败才报错，并逐个提示是哪个文件没下来。
+每个文件都有独立的换源重试，最终仍失败才会报错，并逐个提示是哪个文件没下来。
 
 ### 方式 B：解压即用
 
