@@ -2013,16 +2013,19 @@ smart_bind_loop_device() {
 # 判据与 install.sh 的 probe_http 完全对齐：15 秒内必须把真实脚本拉到 >100KB
 # 只看 200 不够 —— 国内常见"连得上但只有几 KB/s"，其后拉 147KB 一样超时
 # 301/302 也不算通（常是被劫持或运营商插页）
+# 要求 3 次里至少 2 次达标：实测国内链路常出现"1 次通、2 次 000"，
+# 只要有一次成功就判可用，会把后续真正拉文件直接推下悬崖
 check_github_direct() {
     local url="${GBOX_PROBE_URL:-https://raw.githubusercontent.com/tgszy/gbox-lite/main/scripts/xy_ailg.sh}"
-    local try=1 out code size
+    local try=1 ok=0 out code size
     while [ $try -le 3 ]; do
         out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
             --connect-timeout 8 --max-time 15 "$url" 2>/dev/null)
         code="${out%%|*}"
         size="${out##*|}"
         if [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 100000 ] 2>/dev/null; then
-            return 0
+            ok=$((ok + 1))
+            [ $ok -ge 2 ] && return 0
         fi
         try=$((try + 1))
     done

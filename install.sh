@@ -136,15 +136,17 @@ BASE_URLS=()          # 由 pick_source 按实测结果填充
 # 探测直连是否"真的能用"：15 秒内必须把脚本拉下来（>100KB）才算通
 # 只看状态码不够 —— 国内常见 200 但速度只有几 KB/s，拉 147KB 会超时失败
 # 301/302 不算通：常是被劫持或运营商插页
+# 要求 3 次里至少 2 次达标：实测常出现"1 次通、2 次 000"，一次侥幸成功不代表整条链路可用
 probe_http() {
-    local url="$1" try=1 out code size
+    local url="$1" try=1 ok=0 out code size
     while [ $try -le 3 ]; do
         out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
             --connect-timeout 8 --max-time 15 "$url" 2>/dev/null)
         code="${out%%|*}"
         size="${out##*|}"
         if [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 100000 ] 2>/dev/null; then
-            return 0
+            ok=$((ok + 1))
+            [ $ok -ge 2 ] && return 0
         fi
         try=$((try + 1))
     done
