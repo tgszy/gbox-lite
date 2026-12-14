@@ -66,9 +66,7 @@ function get_config_path() {
         done < <(docker ps -a | grep "$image")
     done
     if [ ${#results[@]} -eq 0 ]; then
-        read -erp "请输入alist/g-box的配置目录路径：(直接回车将使用/etc/xiaoya目录) " config_dir
-        config_dir=${config_dir:-"/etc/xiaoya"}
-        check_path $config_dir
+        ask_install_path "/etc/xiaoya" "alist/g-box 配置目录"
     elif [ ${#results[@]} -eq 1 ]; then
         docker_name=$(echo "${results[0]}" | awk '{print $1}')
         config_dir=$(echo "${results[0]}" | awk '{print $2}')
@@ -2146,16 +2144,10 @@ function user_gbox() {
         INFO "你原来G-Box/小雅alist/tvbox的配置路径是：${Blue}${config_dir}${NC}，可使用原有配置继续安装！"
         read -erp "确认请按任意键，或者按N/n手动输入路径：" user_select_0
         if [[ $user_select_0 == [Nn] ]]; then
-            echo -e "\033[1;35m请输入您的小雅g-box配置文件路径:\033[0m"
-            read -r config_dir
-            check_path $config_dir
-            INFO "G-Box配置路径为：$config_dir"
+            ask_install_path "/etc/g-box" "G-Box 安装路径"
         fi
     else
-        read -erp "请输入G-Box的安装路径，使用默认的/etc/g-box可直接回车：" config_dir
-        config_dir=${config_dir:-"/etc/g-box"}
-        check_path $config_dir
-        INFO "G-Box配置路径为：$config_dir"
+        ask_install_path "/etc/g-box" "G-Box 安装路径"
     fi
     if [[ -f "${config_dir}/atv.mv.db" ]]; then
         INFO "${Yellow}检测到旧的g-box配置文件！${NC}"
@@ -2431,7 +2423,7 @@ fuck_docker() {
     echo -e "——————————————————————————————————————————————————————————————————————————————————"
     echo -e ""
 
-    INFO "正在检测网络环境（两项并行探测，最坏约 40 秒）……"
+    INFO "正在检测网络环境（两项并行探测，最坏约 45 秒）……"
     local hub_ok=0 gh_ok=0
     local _tmpd="${GBOX_TMP:-/tmp}"
     local _ghf="${_tmpd}/.gbx_gh_$$" _hubf="${_tmpd}/.gbx_hub_$$"
@@ -3335,6 +3327,13 @@ LOGO
 }
 
 main_menu() {
+    # 非交互式终端（管道、脚本调用）下菜单无法工作，直接退出，避免 EOF 后无限刷屏
+    if [ ! -t 0 ] && [ -z "${GBOX_ALLOW_NONTTY:-}" ]; then
+        echo -e "${ERROR} 当前不是交互式终端，无法显示菜单"
+        echo -e "${INFO} 请通过 SSH 登录后在终端里直接运行本脚本"
+        echo -e "${INFO} 若要在脚本中调用，请设置 GBOX_ALLOW_NONTTY=1 并使用子命令（如 bash xy_ailg.sh g-box）"
+        exit 1
+    fi
     clear
     st_gbox=$(setup_status "$(docker ps -a | grep -E 'ailg/g-box' | awk '{print $NF}' | head -n1)")
     st_alist=$(setup_status "$(docker ps -a | grep -E 'ailg/alist' | awk '{print $NF}' | head -n1)")

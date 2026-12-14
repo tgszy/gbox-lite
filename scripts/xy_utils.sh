@@ -270,6 +270,34 @@ check_path() {
     fi
 }
 
+# ——— 安装路径：给推荐值，同时允许用户自由修改 ———
+# 推荐值与 AI老G 原版保持完全一致（G-Box 安装用 /etc/g-box，配置检测用 /etc/xiaoya）
+# 这样做是因为该路径会同时决定 G-Box 容器挂载点、Emby 挂载、xy-emd 与 img 的关联方式，
+# 自成一套会与原版行为产生偏差
+
+# ask_install_path <推荐路径> <用途说明> [目标变量名，默认 config_dir]
+# 回车采纳推荐值，也可输入任意绝对路径；随后沿用原版 check_path 做存在性校验与创建
+ask_install_path() {
+    local def="$1" what="${2:-配置目录}" var="${3:-config_dir}" input
+
+    echo -e "\033[1;33m请设置 ${what}\033[0m"
+    echo -e "  推荐路径：\033[1;32m${def}\033[0m（与 AI老G 原版一致）"
+    while :; do
+        read -erp "直接回车使用推荐路径，或输入其他完整路径：" input
+        input="${input:-$def}"
+        input="${input%/}"
+        input="${input:-/}"
+        case "$input" in
+            /*) break ;;
+            *) WARN "请使用以 / 开头的绝对路径" ;;
+        esac
+    done
+
+    printf -v "$var" '%s' "$input"
+    check_path "$input"
+    INFO "${what}：${Blue}${input}${NC}"
+}
+
 setup_status() {
     if docker container inspect "${1}" > /dev/null 2>&1; then
         echo -e "${Green}已安装${NC}"
@@ -1981,14 +2009,21 @@ smart_bind_loop_device() {
 
 # ——— 官方直连探测：只看实测结果，不靠 IP 归属猜测 ———
 
-# GitHub 官方域名能否直连（200 视为可用；重试 3 次对抗国内链路抖动）
+# GitHub 官方域名能否直连
+# 判据与 install.sh 的 probe_http 完全对齐：15 秒内必须把真实脚本拉到 >100KB
+# 只看 200 不够 —— 国内常见"连得上但只有几 KB/s"，其后拉 147KB 一样超时
+# 301/302 也不算通（常是被劫持或运营商插页）
 check_github_direct() {
-    local try=1 code
+    local url="${GBOX_PROBE_URL:-https://raw.githubusercontent.com/tgszy/gbox-lite/main/scripts/xy_ailg.sh}"
+    local try=1 out code size
     while [ $try -le 3 ]; do
-        code=$(curl -s -o /dev/null -w '%{http_code}' \
-            --connect-timeout 8 --max-time 12 \
-            "https://raw.githubusercontent.com/octocat/Hello-World/master/README" 2>/dev/null)
-        [ "$code" = "200" ] && return 0
+        out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
+            --connect-timeout 8 --max-time 15 "$url" 2>/dev/null)
+        code="${out%%|*}"
+        size="${out##*|}"
+        if [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 100000 ] 2>/dev/null; then
+            return 0
+        fi
         try=$((try + 1))
     done
     return 1
@@ -2923,7 +2958,7 @@ rebuild_container() {
 }
 
 export -f INFO ERROR WARN \
-    check_path check_port check_space check_root check_env check_loop_support check_qnap \
+    check_path ask_install_path check_port check_space check_root check_env check_loop_support check_qnap \
     setup_status command_exists \
     docker_pull update_ailg restore_containers restore_containers_simple \
     xy_media_reunzip \

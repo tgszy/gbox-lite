@@ -125,6 +125,8 @@ trap cleanup EXIT INT TERM
 _repo_raw="https://raw.githubusercontent.com/${GH_OWNER}/${GH_REPO}/${GH_BRANCH}"
 _raw_base="${_repo_raw}/scripts"
 _gh_probe="${_raw_base}/xy_ailg.sh"    # 直接拿真正要下载的脚本试，判得更准
+# 传给 xy_utils.sh 的 check_github_direct，让两处探测用同一个目标、同一套判据
+export GBOX_PROBE_URL="$_gh_probe"
 _ACCEL_URLS=(
     "https://ghfast.top/${_raw_base}"
     "https://github.tbedu.top/${_raw_base}"
