@@ -459,16 +459,18 @@ setup_gh_base() {
 # 加速站在 chunked / 多段 302 情况下不给 Content-Length，再用 Range 探一次
 _fetch_total() {
     local url="$1" h v
-    h=$(curl -sIL --connect-timeout 6 --max-time 12 "$url" 2>/dev/null | tr -d '\r')
+    # 先走真实的 GET 路径（Range 0-0），加速站对 POST/HEAD 常有额外限流，GET 更稳
+    h=$(curl -s -o /dev/null -D - --connect-timeout 6 --max-time 12 \
+        -H 'Range: bytes=0-0' "$url" 2>/dev/null | tr -d '\r')
     v=$(printf '%s\n' "$h" | awk '
+        tolower($1)=="content-range:"{ n=split($0,b,"/"); if (b[n]+0 > m) m=b[n]+0 }
         tolower($1)=="content-length:"{ if ($2+0 > m) m=$2+0 }
-        tolower($1)=="content-range:"{ split($2,a,"/"); if (a[2]+0 > m) m=a[2]+0 }
         END{ if (m > 0) print m }')
     if [ -z "$v" ]; then
-        h=$(curl -s -o /dev/null -D - --connect-timeout 6 --max-time 12 \
-            -H 'Range: bytes=0-0' "$url" 2>/dev/null | tr -d '\r')
+        h=$(curl -sIL --connect-timeout 6 --max-time 12 "$url" 2>/dev/null | tr -d '\r')
         v=$(printf '%s\n' "$h" | awk '
-            tolower($1)=="content-range:"{ split($2,a,"/"); if (a[2]+0 > m) m=a[2]+0 }
+            tolower($1)=="content-length:"{ if ($2+0 > m) m=$2+0 }
+            tolower($1)=="content-range:"{ n=split($0,b,"/"); if (b[n]+0 > m) m=b[n]+0 }
             END{ if (m > 0) print m }')
     fi
     [ -z "$v" ] && v=0
