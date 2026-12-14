@@ -3465,10 +3465,16 @@ logo() {
        \______/         \_______/  \______/ \__|  \__|
 
 \033[1;32m———————————————————————————————————————————————————————————————————————————————————\033[0m
-# Copyright (c) 2025 AI老G <\033[1;36mhttps://space.bilibili.com/252166818\033[0m>
-# Fork 维护：TGszy <\033[1;36mhttps://github.com/tgszy/gbox-lite\033[0m>
-# 本项目基于上游脚本裁剪，仅保留 Emby 相关功能；调度逻辑、镜像、资源均沿用上游。
-# 如觉得好用，欢迎给上游原作者打赏：\033[1;36mhttps://ailg.ggbond.org/3q.jpg\033[0m
+# Copyright (c) 2025 AI老G
+#   \033[1;36mspace.bilibili.com/252166818\033[0m
+#
+# Fork 维护：TGszy
+#   \033[1;36mgithub.com/tgszy/gbox-lite\033[0m
+#
+# 基于上游脚本裁剪，仅保留 Emby 相关功能
+# 调度逻辑、镜像、资源均沿用上游
+#
+# 打赏原作者：\033[1;36mailg.ggbond.org/3q.jpg\033[0m
 LOGO
 }
 
