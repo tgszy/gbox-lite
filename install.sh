@@ -454,13 +454,31 @@ setup_gh_base() {
 # ————————————————————————————————————————————————————————————————————————————
 # 带进度下载
 # ————————————————————————————————————————————————————————————————————————————
+# 取远端文件总大小：Content-Length 或 Content-Range 的 total，取所有响应里的最大值
+# 加速站在 chunked / 多段 302 情况下不给 Content-Length，再用 Range 探一次
+_fetch_total() {
+    local url="$1" h v
+    h=$(curl -sIL --connect-timeout 6 --max-time 12 "$url" 2>/dev/null | tr -d '\r')
+    v=$(printf '%s\n' "$h" | awk '
+        tolower($1)=="content-length:"{ if ($2+0 > m) m=$2+0 }
+        tolower($1)=="content-range:"{ split($2,a,"/"); if (a[2]+0 > m) m=a[2]+0 }
+        END{ if (m > 0) print m }')
+    if [ -z "$v" ]; then
+        h=$(curl -s -o /dev/null -D - --connect-timeout 6 --max-time 12 \
+            -H 'Range: bytes=0-0' "$url" 2>/dev/null | tr -d '\r')
+        v=$(printf '%s\n' "$h" | awk '
+            tolower($1)=="content-range:"{ split($2,a,"/"); if (a[2]+0 > m) m=a[2]+0 }
+            END{ if (m > 0) print m }')
+    fi
+    [ -z "$v" ] && v=0
+    printf '%s' "$v"
+}
+
 download_with_progress() {
     local url="$1" out="$2" label="$3"
     local total=0
 
-    total=$(curl -sIL --connect-timeout 8 --max-time 15 "$url" 2>/dev/null \
-        | tr -d '\r' | awk 'tolower($1)=="content-length:"{v=$2} END{print v+0}')
-    [ -z "$total" ] && total=0
+    total=$(_fetch_total "$url")
 
     : > "$out" 2>/dev/null
     curl -sL --connect-timeout 15 --max-time 120 --speed-time 20 --speed-limit 5120 \
@@ -474,7 +492,7 @@ download_with_progress() {
             printf "\r\033[2K  %-13s [ %9s / %9s  %3d%% ]" \
                 "$label" "$(_fmt_size "$cur")" "$(_fmt_size "$total")" $((cur * 100 / total))
         else
-            printf "\r\033[2K  %-13s [ %9s /   未知   ]" "$label" "$(_fmt_size "$cur")"
+            printf "\r\033[2K  %-13s [ %9s /   --   ]" "$label" "$(_fmt_size "$cur")"
         fi
         sleep 0.2
     done
