@@ -458,23 +458,25 @@ setup_gh_base() {
 # 取远端文件总大小：Content-Length 或 Content-Range 的 total，取所有响应里的最大值
 # 加速站在 chunked / 多段 302 情况下不给 Content-Length，再用 Range 探一次
 _fetch_total() {
-    local url="$1" h v
-    # 先走真实的 GET 路径（Range 0-0），加速站对 POST/HEAD 常有额外限流，GET 更稳
-    h=$(curl -s -o /dev/null -D - --connect-timeout 6 --max-time 12 \
-        -H 'Range: bytes=0-0' "$url" 2>/dev/null | tr -d '\r')
-    v=$(printf '%s\n' "$h" | awk '
-        tolower($1)=="content-range:"{ n=split($0,b,"/"); if (b[n]+0 > m) m=b[n]+0 }
-        tolower($1)=="content-length:"{ if ($2+0 > m) m=$2+0 }
-        END{ if (m > 0) print m }')
-    if [ -z "$v" ]; then
-        h=$(curl -sIL --connect-timeout 6 --max-time 12 "$url" 2>/dev/null | tr -d '\r')
+    local url="$1" h v try=1
+    while [ $try -le 2 ]; do
+        # 先走真实 GET 路径（Range 0-0），加速站对 HEAD 常额外限流，GET 命中率更高
+        h=$(curl -s -o /dev/null -D - --connect-timeout 8 --max-time 18 \
+            -H 'Range: bytes=0-0' "$url" 2>/dev/null | tr -d '\r')
         v=$(printf '%s\n' "$h" | awk '
-            tolower($1)=="content-length:"{ if ($2+0 > m) m=$2+0 }
             tolower($1)=="content-range:"{ n=split($0,b,"/"); if (b[n]+0 > m) m=b[n]+0 }
+            tolower($1)=="content-length:"{ if ($2+0 > m) m=$2+0 }
             END{ if (m > 0) print m }')
-    fi
-    [ -z "$v" ] && v=0
-    printf '%s' "$v"
+        if [ -n "$v" ]; then printf '%s' "$v"; return 0; fi
+        try=$((try + 1))
+    done
+    # 兜底：常规 HEAD（跟随跳转）
+    h=$(curl -sIL --connect-timeout 8 --max-time 15 "$url" 2>/dev/null | tr -d '\r')
+    v=$(printf '%s\n' "$h" | awk '
+        tolower($1)=="content-length:"{ if ($2+0 > m) m=$2+0 }
+        tolower($1)=="content-range:"{ n=split($0,b,"/"); if (b[n]+0 > m) m=b[n]+0 }
+        END{ if (m > 0) print m }')
+    printf '%s' "${v:-0}"
 }
 
 download_with_progress() {
