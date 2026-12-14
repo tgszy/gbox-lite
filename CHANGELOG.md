@@ -5,6 +5,42 @@
 
 ---
 
+## v0.1.9
+
+### 真凶：shell 里的代理变量把本机请求也代理了
+
+v0.1.8 上线后现象照旧，但报错前的输出变了：不再打印 `remotesize is: 0`，而是探测静默失败。逐项实测后定位到根因不在超时，而在**代理**：
+
+用户在同一个 SSH 会话里执行过 `export http_proxy=http://127.0.0.1:20171`（拉 GitHub 用），脚本里的 `curl` 会继承这两个变量，于是连 `192.168.0.111:5678`（本机 alist）也被丢给 v2raya：
+
+```
+$ curl -x http://127.0.0.1:20171 ... http://192.168.0.111:5678/d/ailg_jf/115/emby/emby-ailg-lite-115-4.9.mp4
+HTTP/1.1 503 Service Unavailable
+Content-Length: 0            ← 探测解析出 0，判定"远端文件不存在"
+```
+
+去掉代理后同一条 URL 完全正常：
+
+```
+HTTP/1.1 302 Found
+Content-Length: 278
+HTTP/1.1 200 OK
+Content-Length: 119160923776     媒体库镜像 111G
+Content-Length: 9128601216       config 镜像   8.5G
+```
+
+上游 Ailg 原脚本这一段与 fork 前完全一致（都是 `--max-time 10`、5 次无间隔重试、失败即 `exit 1`），所以在同样的环境下上游也会以同样方式失败——这不是 fork 引入的问题。
+
+改动：
+
+1. **patch 002：脚本启动时自动把本机与局域网地址写入 `no_proxy` / `NO_PROXY`**（`127.0.0.1`、`localhost`、`::1`，加上 `hostname -I` 返回的局域网 IP）。外网仍走代理，本地直连。
+2. `probe_remote_size()` 额外加 `--noproxy '*'`，对 alist 的探测永不经过代理。
+3. 失败提示里打印当前 `http_proxy` / `https_proxy`，并给出 `unset http_proxy https_proxy` 的处置办法，避免下次再对着"网络故障"排查半天。
+
+> 注：`no_proxy` 只能按主机名/域名匹配，curl 不支持 CIDR 网段，因此这里枚举的是本机实际网卡地址。若 alist 跑在另一台机器上，请把它的 IP 补进 `no_proxy`。
+
+---
+
 ## v0.1.8
 
 ### 修复镜像体积探测超时导致的「获取文件大小失败」误判

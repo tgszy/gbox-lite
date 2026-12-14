@@ -20,6 +20,18 @@
 # ===== fork patch 001: 可配置基址（改自建源只需改这一行/或设同名环境变量）=====
 AILG_BASE="${AILG_BASE:-https://ailg.ggbond.org}"
 # =====================================================================
+# ===== fork patch 002: 本机/局域网地址一律绕过代理 =====
+# 用户常在 SSH 里 export http_proxy/https_proxy 去拉 GitHub，脚本里的 curl 会继承，
+# 于是连 192.168.0.111:5678（本机 alist）也被丢给代理，v2raya 直接回
+# "503 Service Unavailable + Content-Length: 0"，体积探测因此解析出 0，
+# 被误判成"远端文件不存在"。这里把本机与局域网地址加进 no_proxy。
+if [ -n "$http_proxy$https_proxy$HTTP_PROXY$HTTPS_PROXY" ]; then
+    _lan_ips=$(hostname -I 2>/dev/null | tr ' ' ',')
+    export no_proxy="127.0.0.1,localhost,::1,${_lan_ips%,},${no_proxy:-}"
+    export NO_PROXY="$no_proxy"
+    unset _lan_ips
+fi
+# =====================================================
 source "$(dirname "$0")/xy_utils.sh"
 source "$(dirname "$0")/xy_sync.sh"
 
@@ -59,7 +71,7 @@ _expand_save_g() {
 probe_remote_size() {
     local url="$1" tries="${2:-3}" out="" i
     for i in $(seq 1 "$tries"); do
-        out=$(curl -sL -D - -o /dev/null --connect-timeout 10 --max-time 60 "$url" 2>/dev/null \
+        out=$(curl -sL --noproxy '*' -D - -o /dev/null --connect-timeout 10 --max-time 60 "$url" 2>/dev/null \
             | grep -i "^Content-Length" | cut -d' ' -f2 | tail -n 1 | tr -d '\r')
         case "$out" in
             ''|*[!0-9]*) out="" ;;
@@ -567,6 +579,10 @@ function user_emby_fast() {
     fi
 
     if [ -z "$remote_size" ] || [ -z "$remote_config_size" ] || [ "$remote_size" -lt 100000 ] || [ "$remote_config_size" -lt 100000 ]; then
+        if [ -n "$http_proxy$https_proxy$HTTP_PROXY$HTTPS_PROXY" ]; then
+            WARN "当前 shell 存在代理变量：http_proxy=${http_proxy:-} https_proxy=${https_proxy:-}"
+            WARN "若代理拦截了本机地址，请先执行 unset http_proxy https_proxy 再重跑脚本"
+        fi
         ERROR "获取文件大小失败，请检查网络后重新运行脚本！"
         echo -e "${Yellow}排障步骤：\n1、检查5678打开alist能否正常播放（排除token失效和风控！）"
         echo -e "${Yellow}2、检查alist配置目录的docker_address.txt是否正确指向你的alist访问地址，\n   应为宿主机+5678端口，示例：http://192.168.2.3:5678"
