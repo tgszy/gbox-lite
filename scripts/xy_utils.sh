@@ -1188,7 +1188,7 @@ xy_media_reunzip() {
                 ailg/ggbond:latest \
                 bash -c "cd /source_temp_dir && \
                         echo '正在下载 ${file_to_download}...' && \
-                        aria2c -o \"${file_to_download}\" --auto-file-renaming=false --allow-overwrite=true -c -x6 \"${xiaoya_addr}/d/元数据/${file_to_download}\" && \
+                        aria2c -o \"${file_to_download}\" --auto-file-renaming=false --allow-overwrite=true -c -x6 --no-proxy=\"*\" \"${xiaoya_addr}/d/元数据/${file_to_download}\" && \
                         echo '正在解压 ${file_to_download}...' && \
                         if [ \"$file_to_download\" = \"config.mp4\" ]; then \
                             7z x -aoa -bb1 -mmt=16 \"${file_to_download}\" -o\"/dist/\" ; \

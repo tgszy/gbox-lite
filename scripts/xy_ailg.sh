@@ -32,6 +32,30 @@ if [ -n "$http_proxy$https_proxy$HTTP_PROXY$HTTPS_PROXY" ]; then
     unset _lan_ips
 fi
 # =====================================================
+# ===== fork patch 003: 三条网络通道职责分离，禁止混用 =====
+# 本脚本涉及三类完全不同的加速，作用对象和生效范围各不相同，串用会直接拖死下载：
+#
+#   ① Docker 镜像拉取 —— 只用 Docker Hub 镜像站
+#      对象：ailg/g-box、ailg/ggbond 等镜像
+#      实现：docker_pull() 读 <配置目录>/docker_mirrors.txt，
+#            拼成 docker pull <镜像站>/<repo:tag>
+#      禁止：不要套 GitHub 加速站前缀，也不要加 -x 代理
+#
+#   ② GitHub 文件下载 —— 只用 GitHub 加速站，其次直连
+#      对象：仓库 raw 文件、releases 资产（pg.zip / zx.zip）、脚本自身
+#      实现：gh_curl() + gh_proxy（ghfast.top / github.tbedu.top / tvv.tw），
+#            gh_proxy="https://" 表示直连（拼接时必须当作空前缀）
+#      禁止：不要套 Docker 镜像站前缀
+#
+#   ③ g-box 容器内 Java 出网 —— 只用局域网代理
+#      对象：g-box 里 Java 面板发起的 GitHub 请求（pg/zx 资源包）
+#      实现：proxy.txt → JAVA_TOOL_OPTIONS 里的 -Dhttp.proxyHost / -Dhttps.proxyHost
+#      原因：Java 不读 HTTP_PROXY / HTTPS_PROXY 环境变量，只认 JVM 系统属性
+#
+# 另外两处必须"绝对不走代理"的流量：
+#   · aria2c 下载 111G Emby 镜像与元数据 —— 目标是本机 alist，已全部带 --no-proxy="*"
+#   · 体积探测、端口检测等本机/局域网 curl —— 由 patch 002 的 no_proxy 覆盖
+# =====================================================
 source "$(dirname "$0")/xy_utils.sh"
 source "$(dirname "$0")/xy_sync.sh"
 
@@ -320,7 +344,7 @@ function user_emby_fast() {
         do_download() {
             docker exec $docker_name ali_clear -1 > /dev/null 2>&1
             docker run --rm --net=host -v $target_dir:/image ailg/ggbond:latest \
-                aria2c -o /image/$file_name --auto-file-renaming=false --allow-overwrite=true -c -x6 "$download_url"
+                aria2c -o /image/$file_name --auto-file-renaming=false --allow-overwrite=true -c -x6 --no-proxy="*" "$download_url"
         }
         
         need_download() {
@@ -369,7 +393,7 @@ function user_emby_fast() {
         if [[ $ok_115 =~ ^[Yy]$ ]]; then
             docker exec $docker_name ali_clear -1 > /dev/null 2>&1
             docker run --rm --net=host -v $image_dir:/image ailg/ggbond:latest \
-                aria2c -o /image/test.mp4 --auto-file-renaming=false --allow-overwrite=true -c -x6 "$docker_addr/d/ailg_jf/115/gbox_intro.mp4" > /dev/null 2>&1
+                aria2c -o /image/test.mp4 --auto-file-renaming=false --allow-overwrite=true -c -x6 --no-proxy="*" "$docker_addr/d/ailg_jf/115/gbox_intro.mp4" > /dev/null 2>&1
             test_file_size=$(du -b $image_dir/test.mp4 2>/dev/null | cut -f1)
             if [[ ! -f $image_dir/test.mp4.aria2 ]] && [[ $test_file_size -eq 17675105 ]]; then
                 rm -f $image_dir/test.mp4
@@ -1993,7 +2017,7 @@ function xy_emby_music() {
             --workdir=/download \
             -e LANG=C.UTF-8 \
             ailg/ggbond:latest \
-            aria2c -o music.mp4 --continue=true -x6 --conditional-get=true --allow-overwrite=true "${xiaoya_addr}/d/元数据/music.mp4"
+            aria2c -o music.mp4 --continue=true -x6 --no-proxy="*" --conditional-get=true --allow-overwrite=true "${xiaoya_addr}/d/元数据/music.mp4"
         
         local_size=$(du -b ${GBOX_TMP}/music.mp4 | cut -f1)
         
@@ -2681,20 +2705,36 @@ ensure_pg_zx() {
         ok=""
 
         INFO "${name} 目标版本 ${tag}，开始预取……"
-        local -a cands=("$base")
-        [ -n "$accel_prefix" ] && cands+=("${accel_prefix}${base}")
-        cands+=("https://ghfast.top/${base}" "https://github.tbedu.top/${base}" "https://tvv.tw/${base}")
+
+        # 通道纪律：GitHub 文件优先走 GitHub 加速站，其次直连，
+        # 局域网代理是第三顺位兜底（它的本职是给容器内 Java 用，不在宿主机环节抢戏）
+        local -a accels=()
+        [ -n "$accel_prefix" ] && accels+=("${accel_prefix}${base}")
+        accels+=("https://ghfast.top/${base}" "https://github.tbedu.top/${base}" "https://tvv.tw/${base}")
+        local -a cands=("${accels[@]}" "$base")
+
         for cand in "${cands[@]}"; do
             [ -z "$cand" ] && continue
             rm -f "$tmp"
             if _curl_fetch "$cand" "$tmp" ""; then ok=1; break; fi
-            if [ -n "$proxy_url" ] && _curl_fetch "$cand" "$tmp" "$proxy_url"; then ok=1; break; fi
         done
+
+        # 加速站和直连全废，才借用局域网代理
+        if [ -z "$ok" ] && [ -n "$proxy_url" ]; then
+            INFO "GitHub 加速站与直连均未成功，最后改走局域网代理"
+            for cand in "${cands[@]}"; do
+                [ -z "$cand" ] && continue
+                rm -f "$tmp"
+                if _curl_fetch "$cand" "$tmp" "$proxy_url"; then ok=1; break; fi
+            done
+        fi
 
         if [ -n "$ok" ] && unzip -tq "$tmp" >/dev/null 2>&1; then
             mv -f "$tmp" "$zip"
-            # Java 可能从 /data 或 /www/data 取，两处都放一份
-            cp -f "$zip" "${config_dir}/${name}.zip" 2>/dev/null
+            # Java 可能从 /data 或 /www/data 取，两处都放一份；
+            # 同一分区用硬链接，省掉第二份 100 MB
+            ln -f "$zip" "${config_dir}/${name}.zip" 2>/dev/null || \
+                cp -f "$zip" "${config_dir}/${name}.zip" 2>/dev/null
             INFO "✅ ${name}.zip 就绪（$(du -h "$zip" | cut -f1)），校验通过"
         else
             rm -f "$tmp"
@@ -3254,7 +3294,7 @@ function temp_lgkp() {
             --workdir=/download \
             -e LANG=C.UTF-8 \
             ailg/ggbond:latest \
-            aria2c -o "老G看片.mp4" --continue=true -x6 --conditional-get=true --allow-overwrite=true "${docker_address}/d/ailg_jf/115/emby/老G看片.mp4"; then
+            aria2c -o "老G看片.mp4" --continue=true -x6 --no-proxy="*" --conditional-get=true --allow-overwrite=true "${docker_address}/d/ailg_jf/115/emby/老G看片.mp4"; then
             
             local_size=$(du -b ${GBOX_TMP}/老G看片.mp4 | cut -f1)
             remote_size_check=$(curl -sL -r 0-0 -D - -o /dev/null --max-time 10 "${docker_address}/d/ailg_jf/115/emby/老G看片.mp4" | grep -i "Content-Range" | cut -d'/' -f2 | tr -d '\r')
