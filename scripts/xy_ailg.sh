@@ -472,11 +472,10 @@ function user_emby_fast() {
             ;;
         [Bb])
             clear
-            main_menu
-            return
+            return 0
             ;;
         [Qq])
-            exit
+            exit ${GBOX_EXIT_SIGNAL}
             ;;
         *)
             ERROR "输入错误，按任意键重新输入！"
@@ -489,8 +488,7 @@ function user_emby_fast() {
     if [[ $st_gbox =~ "未安装" ]]; then
         ERROR "请先安装G-Box，再执行本安装！"
         read -erp -n 1 '按任意键返回主菜单'
-        main_menu
-        return
+        return 0
     fi
     umask 000
     [ -z "${config_dir}" ] && get_config_path
@@ -852,11 +850,10 @@ ailg_uninstall() {
             ;;
         [Bb])
             clear
-            user_selecto
-            break
+            return 0
             ;;
         [Qq])
-            exit
+            exit ${GBOX_EXIT_SIGNAL}
             ;;
         *)
             ERROR "输入错误，按任意键重新输入！"
@@ -866,7 +863,7 @@ ailg_uninstall() {
         esac
     done
     read -n 1 -rp "按任意键返回主菜单"
-    main_menu
+    return 0
 }
 
 img_uninstall() {   
@@ -978,10 +975,9 @@ img_uninstall() {
                         INFO "按任意键返回主菜单，或按q退出！"
                         read -erp -n 1 end_select
                         if [[ "${end_select}" =~ ^[Qq]$ ]]; then
-                            exit
+                            exit ${GBOX_EXIT_SIGNAL}
                         else
-                            main_menu
-                            return
+                            return 0
                         fi  
                     else
                         INFO "已卸载${Yellow}${emby_name}${NC}容器，未删除镜像文件！"
@@ -990,10 +986,9 @@ img_uninstall() {
                         INFO "按任意键返回主菜单，或按q退出！"
                         read -erp -n 1 end_select
                         if [[ "${end_select}" =~ ^[Qq]$ ]]; then
-                            exit
+                            exit ${GBOX_EXIT_SIGNAL}
                         else
-                            main_menu
-                            return
+                            return 0
                         fi
                     fi
                     break
@@ -1005,20 +1000,18 @@ img_uninstall() {
             INFO "您未安装任何老G速装版emby，按任意键返回主菜单，或按q退出！"
             read -erp -n 1 end_select
             if [[ "${end_select}" =~ ^[Qq]$ ]]; then
-                exit
+                exit ${GBOX_EXIT_SIGNAL}
             else
-                main_menu
-                return
+                return 0
             fi
         fi
     else
         INFO "您未安装任何老G速装版emby，按任意键返回主菜单，或按q退出！"
         read -erp -n 1 end_select
         if [[ "${end_select}" =~ ^[Qq]$ ]]; then
-            exit
+            exit ${GBOX_EXIT_SIGNAL}
         else
-            main_menu
-            return
+            return 0
         fi
     fi
 }
@@ -1974,7 +1967,7 @@ user_selecto() {
         10) modify_container_interactive; break ;;
         11) emby_health_check_and_fix; break ;;
         [Bb]) clear; break ;;
-        [Qq]) exit 0 ;;
+        [Qq]) exit ${GBOX_EXIT_SIGNAL} ;;
         *)
             ERROR "输入错误，按任意键重新输入！"
             read -r -n 1
@@ -1983,14 +1976,13 @@ user_selecto() {
         esac
     done
     read -n 1 -rp "按任意键返回主菜单"
-    main_menu
+    return 0
 }
 
 function xy_emby_music() {
     if [[ $st_gbox =~ "未安装" ]]; then
         ERROR "请先安装G-Box，再执行本安装！"
-        main_menu
-        return
+        return 0
     fi
     umask 000
     [ -z "${config_dir}" ] && get_config_path
@@ -2100,7 +2092,6 @@ function add_player() {
     if [[ "$add_player_choice" == [Rr] ]]; then
         restore_player=1
     elif [[ "$add_player_choice" != [Yy] ]]; then
-        main_menu
         return 0
     fi
     INDEX_FILE=$(docker exec "$container_name" sh -c "find /system /app /opt -name index.html 2>/dev/null")
@@ -2144,7 +2135,7 @@ function add_player() {
     fi
     
     read -n 1 -rp "按任意键返回主菜单"
-    main_menu
+    return 0
 }
 
 fix_docker() {
@@ -2362,8 +2353,7 @@ function user_gbox() {
             exit 1
         fi
     else
-        main_menu
-        return
+        return 0
     fi
     check_port "g-box"
     
@@ -3453,7 +3443,7 @@ function temp_lgkp() {
             rm -f ${GBOX_TMP}/老G看片.mp4
             
             INFO "任务完成，返回主菜单..."
-            main_menu
+            return 0
         else
             ERROR "老G看片资源解压失败，请检查磁盘空间或重新运行脚本！"
         fi
@@ -3955,6 +3945,48 @@ logo() {
 LOGO
 }
 
+# ══════════════════════════════════════════════════════════════════════
+# 功能模块统一出口（v0.1.13）
+#
+# 原来各功能跑完就 exit，直接把人踢出脚本，想再做一个操作就得从头跑一遍菜单。
+# 现在功能模块统一放进子 shell 执行：模块内部任何 exit 都只结束这一次操作，
+# 回到这里给出「回主菜单 / 退出脚本」的选择。
+#
+# 约定：模块用 exit 99 表示"用户明确要退出整个脚本"，其余退出码一律当正常结束。
+# ══════════════════════════════════════════════════════════════════════
+GBOX_EXIT_SIGNAL=99
+
+gbx_end_prompt() {
+    local _a=""
+    echo ""
+    echo -e "${Green}──────────────────────────────────────────────${NC}"
+    echo -e "   ${Yellow}b${NC} ＝ 返回主菜单        ${Yellow}q${NC} ＝ 退出脚本"
+    echo -e "${Green}──────────────────────────────────────────────${NC}"
+    while true; do
+        if ! read -erp "$(echo -e "${Green}请选择（直接回车＝返回主菜单）：${NC}")" _a; then
+            # stdin 已断开（SSH 掉线等），别死循环
+            echo ""
+            exit 0
+        fi
+        case "${_a:-b}" in
+            [Bb]) return 0 ;;
+            [Qq]) echo -e "${Blue}已退出脚本，再见。${NC}"; exit 0 ;;
+            *)    echo -e "${Yellow}请输入 b 或 q${NC}" ;;
+        esac
+    done
+}
+
+# 跑一个功能模块：子 shell 隔离，模块内的 exit 不会带走主流程
+gbx_run_module() {
+    local _rc=0
+    ( "$@" ) || _rc=$?
+    if [ "$_rc" -eq "$GBOX_EXIT_SIGNAL" ]; then
+        echo -e "${Blue}已退出脚本，再见。${NC}"
+        exit 0
+    fi
+    gbx_end_prompt
+}
+
 main_menu() {
     # 非交互式终端（管道、脚本调用）下菜单无法工作，直接退出，避免 EOF 后无限刷屏
     if [ ! -t 0 ] && [ -z "${GBOX_ALLOW_NONTTY:-}" ]; then
@@ -3963,14 +3995,16 @@ main_menu() {
         echo -e "${INFO} 若要在脚本中调用，请设置 GBOX_ALLOW_NONTTY=1 并使用子命令（如 bash xy_ailg.sh g-box）"
         exit 1
     fi
-    clear
-    st_gbox=$(setup_status "$(docker ps -a | grep -E 'ailg/g-box' | awk '{print $NF}' | head -n1)")
-    st_alist=$(setup_status "$(docker ps -a | grep -E 'ailg/alist' | awk '{print $NF}' | head -n1)")
-    st_emby=$(setup_status "$(docker ps -a --format '{{.Names}}' | grep -E '^emby$' | head -n1 | xargs -I {} sh -c 'docker inspect --format "{{ range .Mounts }}{{ println .Source .Destination }}{{ end }}" {} | grep -qE "/xiaoya$ /media\b|\.img /media\.img" && echo {}')")
+    local user_select=""
+    while true; do
+        clear
+        st_gbox=$(setup_status "$(docker ps -a | grep -E 'ailg/g-box' | awk '{print $NF}' | head -n1)")
+        st_alist=$(setup_status "$(docker ps -a | grep -E 'ailg/alist' | awk '{print $NF}' | head -n1)")
+        st_emby=$(setup_status "$(docker ps -a --format '{{.Names}}' | grep -E '^emby$' | head -n1 | xargs -I {} sh -c 'docker inspect --format "{{ range .Mounts }}{{ println .Source .Destination }}{{ end }}" {} | grep -qE "/xiaoya$ /media\b|\.img /media\.img" && echo {}')")
 
-    logo
-    echo -e "————————————————————————————————— \033[1;33m安  装  状  态\033[0m ——————————————————————————————————"
-    echo -e "\e[33m\n\
+        logo
+        echo -e "————————————————————————————————— \033[1;33m安  装  状  态\033[0m ——————————————————————————————————"
+        echo -e "\e[33m\n\
 G-Box：${st_gbox}      \e[33m小雅Emby：${st_emby}\n\
 \e[0m\n\
 ———————————————————————————————————— \033[1;33mA  I  老  G\033[0m ——————————————————————————————————\n\
@@ -3981,19 +4015,18 @@ G-Box：${st_gbox}      \e[33m小雅Emby：${st_emby}\n\
 \033[1;35mX、卸载/扩容/挂载 等周边功能\033[0m\n\
 ———————————————————————————————————————————————————————————————————————————————————"
 
-    read -erp "请输入您的选择（1-2、X或q退出）：" user_select
-    case $user_select in
-        1) clear; user_gbox ;;
-        2) clear; user_emby_fast ;;
-        [Xx]) clear; user_selecto ;;
-        [Qq]) exit 0 ;;
-        *)
-            ERROR "输入错误，按任意键重新输入！"
-            read -r -n 1
-            main_menu
-            return
-            ;;
-    esac
+        read -erp "请输入您的选择（1-2、X或q退出）：" user_select
+        case $user_select in
+            1)     clear; gbx_run_module user_gbox ;;
+            2)     clear; gbx_run_module user_emby_fast ;;
+            [Xx])  clear; gbx_run_module user_selecto ;;
+            [Qq])  exit 0 ;;
+            *)
+                ERROR "输入错误，按任意键重新输入！"
+                read -r -n 1
+                ;;
+        esac
+    done
 }
 
 
