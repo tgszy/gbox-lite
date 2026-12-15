@@ -3987,6 +3987,55 @@ gbx_run_module() {
     gbx_end_prompt
 }
 
+# ===== fork patch 005（v0.1.14）：4567 面板一键配置 =====
+# 为什么走 HTTP API 而不是改数据库：
+# 面板运行时 atv.mv.db 被 Java 独占打开，外部写会锁冲突或损坏；
+# 面板自己对配置的读写全都过 /api/settings，鉴权头是 X-ACCESS-TOKEN，
+# 这条链路是面板前端 index-*.js 里的真实调用，脚本照抄即可，
+# 完事 POST /api/settings/restart-gbox 重启让开关生效。
+# 好处：不停容器、不改库文件、不需要在手机上去点网页表单。
+gbox_panel_locate() {
+    local d
+    for d in "$(dirname "$0")" /etc/g-box /vol1/1000/xiaoya .; do
+        [ -f "$d/gbox_panel.py" ] && { echo "$d/gbox_panel.py"; return 0; }
+    done
+    return 1
+}
+
+gbox_panel_config() {
+    local py3 tool code i
+    py3=$(command -v python3 2>/dev/null)
+    if [ -z "$py3" ]; then
+        ERROR "系统里没有 python3，面板配置功能需要它来拼 JSON"
+        INFO "飞牛 fnOS 默认自带 python3，可用 which python3 确认"
+        return 1
+    fi
+    tool=$(gbox_panel_locate) || {
+        ERROR "找不到 gbox_panel.py"
+        INFO "它应该和 xy_ailg.sh 放在同一目录，或 /etc/g-box/ 下"
+        return 1
+    }
+    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "g-box"; then
+        ERROR "g-box 容器没在运行，请先安装/启动 G-Box"
+        return 1
+    fi
+
+    INFO "等待 4567 面板就绪（最多 60 秒）……"
+    for i in $(seq 1 30); do
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
+               --noproxy '*' "http://127.0.0.1:4567/" 2>/dev/null)
+        if [ -n "$code" ] && [ "$code" != "000" ]; then
+            INFO "面板已响应（HTTP $code）"
+            "$py3" "$tool" wizard
+            return $?
+        fi
+        sleep 2
+    done
+    ERROR "4567 面板 60 秒内没有响应"
+    INFO "先看容器日志：docker logs --tail 80 g-box"
+    return 1
+}
+
 main_menu() {
     # 非交互式终端（管道、脚本调用）下菜单无法工作，直接退出，避免 EOF 后无限刷屏
     if [ ! -t 0 ] && [ -z "${GBOX_ALLOW_NONTTY:-}" ]; then
@@ -4012,13 +4061,16 @@ G-Box：${st_gbox}      \e[33m小雅Emby：${st_emby}\n\
 \n\
 \033[1;35m2、安装/重装 小雅Emby（老G速装版）\033[0m\n\
 \n\
+\033[1;35m3、一键配置 4567 面板（115ck / 功能开关 / 外网地址）\033[0m\n\
+\n\
 \033[1;35mX、卸载/扩容/挂载 等周边功能\033[0m\n\
 ———————————————————————————————————————————————————————————————————————————————————"
 
-        read -erp "请输入您的选择（1-2、X或q退出）：" user_select
+        read -erp "请输入您的选择（1-3、X或q退出）：" user_select
         case $user_select in
             1)     clear; gbx_run_module user_gbox ;;
             2)     clear; gbx_run_module user_emby_fast ;;
+            3)     clear; gbx_run_module gbox_panel_config ;;
             [Xx])  clear; gbx_run_module user_selecto ;;
             [Qq])  exit 0 ;;
             *)

@@ -5,6 +5,87 @@
 
 ---
 
+## v0.1.14
+
+新增：**4567 面板一键配置**。装完 G-Box 不用再开网页手工填表——115 账号、高级设置里的那些开关、Emby/Alist 外网地址，脚本里一次配完，然后自动重启让它生效。
+
+### 先解决"为什么不能直接改数据库"
+
+翻了一圈，面板的全部配置都压在 `/data/atv.mv.db` 里（H2 数据库，48 MB，和影片库同一个库），115 cookie 也是明文躺在 `DRIVER_ACCOUNT` 表的 `COOKIE` 列里。
+
+但**不能从外面直接写**：面板进程（`cn.har01d.alist_tvbox.AListApplication`）启动时就以独占方式占着这个库，H2 内嵌模式不允许第二个写入者，强行写要么锁冲突要么把库写坏。所以只能**只读**（`gbox_cfg.sh` 就是这么干的：拷副本再查）。
+
+### 走面板自己的 API
+
+真正干净的入口是面板的 HTTP 接口。从 `static/assets/index-db*.js`（1.7 MB 压缩后的前端）里把调用链扒出来了：
+
+| 干什么 | 接口 | 说明 |
+|---|---|---|
+| 登录 | `POST /api/accounts/login` | 返回 `{token}` |
+| 鉴权 | 请求头 **`X-ACCESS-TOKEN: <token>`** | 不是 `Authorization: Bearer`，这也是之前一律 403 的原因 |
+| 读配置 | `GET /api/settings` | 返回扁平的 `{name: value}` |
+| 写配置 | `POST /api/settings` | body `{name, value}`，**只收 JSON**，form 会 415 |
+| 账号列表 | `GET /api/pan/accounts` | camelCase 字段 |
+| 保存账号 | `POST /api/pan/accounts`（新建）/ `/<id>`（更新） | 115 的 `type` 是 `PAN115` |
+| 外网地址 | `POST /api/update-url` + `POST /api/run-script` | 两步：先写 `/data/*url.txt`，再跑 `/usr/bin/update_url.sh` 刷新 |
+| 重启 | `POST /api/settings/restart-gbox` | |
+
+### 界面标签 ↔ 真实字段名（从压缩 js 里逐个挖出来的）
+
+这块最容易踩坑，好几个字段名和中文标签**完全对不上**：
+
+| 面板上的标签 | 实际 name |
+|---|---|
+| 清理115[我的接收]目录 | `delete115Folder` |
+| 115清理安全密码 | **`cleanPassword`**（不是 `delete_code_115`，那个是另一套旧字段） |
+| 开启阿里快传115 | `ali_to_115` |
+| 开启重启自动更新 | **`auto_update`** |
+| 网盘文件删除延时 | `delete_delay_time` |
+| 速装Emby内存自动清理 | `emby_memory_auto_clean` |
+| 内存阀值(MB) | `emby_memory_threshold_mb` |
+| 监控间隔(分钟) | `emby_memory_check_interval_min` |
+| 订阅替换阿里token地址 | `replace_ali_token` |
+| 订阅域名支持HTTPS | `enable_https` |
+| 开启调试日志 | `debug_log` |
+| 开启AList调试模式 | `alist_debug` |
+
+`auto_update` 和 `delete_delay_time` 这两项**在你现在的库里根本不存在**（SETTING 表 42 项里没有）。这是正常的：`POST /api/settings` 对不存在的 name 会直接新建，不需要先建表。
+
+顺带把 v0.1.12 埋的一个问题也解释清楚了——`delete_delay_time` 就是"网盘文件删除延时"，之前装大镜像时提示"在 4567 高级设置里把它设成 2 或 3 秒"，现在脚本能直接设了。
+
+### 新增两个东西
+
+**`scripts/gbox_panel.py`** —— 纯标准库（urllib），不依赖 curl / requests：
+
+```
+gbox_panel.py status                      面板通不通
+gbox_panel.py get [KEY ...]               读配置
+gbox_panel.py set KEY=VALUE [...]         批量写
+gbox_panel.py account                     看账号（cookie 脱敏）
+gbox_panel.py url --emby U --alist U      外网地址
+gbox_panel.py restart                     重启面板
+gbox_panel.py wizard                      交互式一次配完
+```
+
+cookie 走 stdin 传入（`--cookie-stdin`），不会出现在 `ps` 的进程命令行里。
+
+**主菜单第 3 项** —— 交互向导，每项都显示当前值，直接回车保持不动：
+
+```
+3、一键配置 4567 面板（115ck / 功能开关 / 外网地址）
+```
+
+流程：等 4567 就绪 → 登录 → 逐项问（115 cookie、主账号、走代理、四个开关、删除延时、内存三项、两个外网地址）→ 汇总确认 → 写入 → 问要不要立刻重启。
+
+### 为什么这条路比"改库 + 重启"好
+
+- 不用停容器，装完立刻能配
+- 不碰 `atv.mv.db`，没有写坏库的风险
+- 面板自己要做的副作用（比如改 `alist_debug` 后的重启标记）由面板自己处理，绕开写库不会漏
+- 写错了再跑一遍就改回来，幂等
+
+---
+
 ## v0.1.13
 
 交互统一：**功能跑完不再把人踢出脚本**，一律停在 `b` 返回主菜单 / `q` 退出脚本。

@@ -107,6 +107,7 @@ cleanup() {
         "${GBOX_TMP}/cron.log"
         "${GBOX_TMP}/xy_utils.sh"
         "${GBOX_TMP}/xy_sync.sh"
+        "${GBOX_TMP}/gbox_panel.py"
     )
     
     for file in "${temp_files[@]}"; do
@@ -137,6 +138,7 @@ SCRIPT_FILES=(
     "xy_utils.sh"
     "xy_sync.sh"
     "share_resources.sh"
+    "gbox_panel.py"
 )
 
 # 网络检测结论
@@ -689,6 +691,7 @@ fetch_one() {
                 "xy_utils.sh") grep -q "setup_colors"   "${GBOX_TMP}/${file}" && ok=0 ;;
                 "xy_sync.sh")  grep -q "xy_emby_sync"   "${GBOX_TMP}/${file}" && ok=0 ;;
                 "share_resources.sh") grep -q "select_share_resources" "${GBOX_TMP}/${file}" && ok=0 ;;
+                "gbox_panel.py") grep -q "X-ACCESS-TOKEN" "${GBOX_TMP}/${file}" && ok=0 ;;
             esac
             if [ $ok -eq 0 ]; then
                 PREFERRED_BASE="$base"
@@ -718,7 +721,7 @@ done
 echo ""
 
 if [ $download_success -eq 1 ] && [ $utils_success -eq 1 ] && [ $sync_success -eq 1 ]; then
-    chmod +x "${GBOX_TMP}"/xy_ailg.sh "${GBOX_TMP}"/xy_utils.sh "${GBOX_TMP}"/xy_sync.sh 2>/dev/null
+    chmod +x "${GBOX_TMP}"/xy_ailg.sh "${GBOX_TMP}"/xy_utils.sh "${GBOX_TMP}"/xy_sync.sh "${GBOX_TMP}"/gbox_panel.py 2>/dev/null
 
     # 主脚本完整性自检：确认下载到的 xy_ailg.sh 带 v0.1.1+ 的短路逻辑
     # raw.githubusercontent 有 CDN 缓存，偶尔会下发旧版，这里提前告知而不是静默重复探测
