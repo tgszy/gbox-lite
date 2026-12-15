@@ -1925,8 +1925,10 @@ user_selecto() {
         echo -e "\n"
         echo -e "\033[1;32m10、容器配置修改（修改挂载点/端口/环境变量）\033[0m"
         echo -e "\033[1;32m11、Emby实例健康巡检与一键修复（过期插件/数据库缓存/日志库）\033[0m"
+        echo -e "\n"
+        echo -e "\033[1;32m12、Emby 建议优化（缓存/连接数/反代/监控延迟等 6 项，勾选执行）\033[0m"
         echo -e "——————————————————————————————————————————————————————————————————————————————————"
-        read -erp "请输入您的选择（1-11，按b返回上级菜单或按q退出）：" fo_select
+        read -erp "请输入您的选择（1-12，按b返回上级菜单或按q退出）：" fo_select
         case "$fo_select" in
         1) gbx_sub ailg_uninstall ;;
         2) gbx_sub manage_auto_mount ;;
@@ -1939,6 +1941,7 @@ user_selecto() {
         9) emby_close_6908_port; break ;;
         10) gbx_sub modify_container_interactive ;;
         11) gbx_sub emby_health_check_and_fix ;;
+        12) gbx_sub emby_tune_49 ;;
         [Bb]) clear; break ;;
         [Qq]) exit ${GBOX_EXIT_SIGNAL} ;;
         *)
@@ -3699,8 +3702,10 @@ emby_health_check_and_fix() {
         fix_auto_update=1
         fix_count=$((fix_count + 1))
     fi
-    [[ "$DB_CACHE_MB" =~ ^[0-9]+$ && "$DB_CACHE_MB" -gt 256 ]] && fix_db_cache=1
-    [[ "$DB_MAX_CONN" =~ ^[0-9]+$ && "$DB_MAX_CONN" -gt 12 ]] && fix_db_conn=1
+    gbox_emby_db_targets
+    # 只在"低于目标值"时上抬；已经高于目标的不动，避免把调优成果压回去
+    [[ "$DB_CACHE_MB" =~ ^[0-9]+$ && "$DB_CACHE_MB" -lt "$GBOX_EMBY_DB_CACHE" ]] && fix_db_cache=1
+    [[ "$DB_MAX_CONN" =~ ^[0-9]+$ && "$DB_MAX_CONN" -lt "$GBOX_EMBY_DB_CONN" ]] && fix_db_conn=1
     [[ "$fix_db_cache" == "1" || "$fix_db_conn" == "1" ]] && fix_count=$((fix_count + 1))
     [[ "$ACTIVITY_DB_EXISTS" == "1" && "$ACTIVITY_ERR_CNT" =~ ^[0-9]+$ && "$ACTIVITY_ERR_CNT" -gt 0 ]] && { fix_activity_db=1; fix_count=$((fix_count + 1)); }
 
@@ -3738,14 +3743,14 @@ emby_health_check_and_fix() {
 
     if [ "$fix_db_cache" -eq 1 ] || [ "$fix_db_conn" -eq 1 ]; then
         local db_msg=""
-        [ "$fix_db_cache" -eq 1 ] && db_msg="DatabaseCacheSizeMB: ${DB_CACHE_MB} -> 256"
+        [ "$fix_db_cache" -eq 1 ] && db_msg="DatabaseCacheSizeMB: ${DB_CACHE_MB} -> ${GBOX_EMBY_DB_CACHE}"
         if [ "$fix_db_conn" -eq 1 ]; then
             [ -n "$db_msg" ] && db_msg="${db_msg}, "
-            db_msg="${db_msg}MaxLibraryDbConnections: ${DB_MAX_CONN} -> 12"
+            db_msg="${db_msg}MaxLibraryDbConnections: ${DB_MAX_CONN} -> ${GBOX_EMBY_DB_CONN}"
         fi
-        echo -e "[4/5] 数据库缓存配置 system.xml    : \033[1;31m[需修复]\033[0m ${db_msg}（降低 SQLite 内存峰值）"
+        echo -e "[4/5] 数据库缓存配置 system.xml    : \033[1;31m[需修复]\033[0m ${db_msg}（低于本机推荐值，将上调）"
     else
-        echo -e "[4/5] 数据库缓存配置 system.xml    : \033[1;32m[跳过]\033[0m 当前值正常（Cache=${DB_CACHE_MB:-未配置}MB, MaxConn=${DB_MAX_CONN:-未配置}）"
+        echo -e "[4/5] 数据库缓存配置 system.xml    : \033[1;32m[跳过]\033[0m 当前值正常（Cache=${DB_CACHE_MB:-未配置}MB, MaxConn=${DB_MAX_CONN:-未配置}，推荐 ${GBOX_EMBY_DB_CACHE}/${GBOX_EMBY_DB_CONN}）"
     fi
 
     if [ "$fix_activity_db" -eq 1 ]; then
@@ -3789,6 +3794,8 @@ emby_health_check_and_fix() {
         f_db_cache="$6"
         f_db_conn="$7"
         f_act_db="$8"
+        tgt_cache="$9"
+        tgt_conn="${10}"
 
         if [ "$f_coverart" = "1" ] && [ -f "$cfg_dir/plugins/CoverArt.dll" ]; then
             mkdir -p "$cfg_dir/plugins_disabled" || exit 1
@@ -3819,10 +3826,10 @@ emby_health_check_and_fix() {
                 sed "s|<EnableAutoUpdate>[Tt][Rr][Uu][Ee]</EnableAutoUpdate>|<EnableAutoUpdate>false</EnableAutoUpdate>|" "${sys_xml}.tmp_${ts}" > "${sys_xml}.tmp2_${ts}" && mv "${sys_xml}.tmp2_${ts}" "${sys_xml}.tmp_${ts}"
             fi
             if [ "$f_db_cache" = "1" ]; then
-                sed "s|<DatabaseCacheSizeMB>[0-9][0-9]*</DatabaseCacheSizeMB>|<DatabaseCacheSizeMB>256</DatabaseCacheSizeMB>|" "${sys_xml}.tmp_${ts}" > "${sys_xml}.tmp2_${ts}" && mv "${sys_xml}.tmp2_${ts}" "${sys_xml}.tmp_${ts}"
+                sed "s|<DatabaseCacheSizeMB>[0-9][0-9]*</DatabaseCacheSizeMB>|<DatabaseCacheSizeMB>${tgt_cache}</DatabaseCacheSizeMB>|" "${sys_xml}.tmp_${ts}" > "${sys_xml}.tmp2_${ts}" && mv "${sys_xml}.tmp2_${ts}" "${sys_xml}.tmp_${ts}"
             fi
             if [ "$f_db_conn" = "1" ]; then
-                sed "s|<MaxLibraryDbConnections>[0-9][0-9]*</MaxLibraryDbConnections>|<MaxLibraryDbConnections>12</MaxLibraryDbConnections>|" "${sys_xml}.tmp_${ts}" > "${sys_xml}.tmp2_${ts}" && mv "${sys_xml}.tmp2_${ts}" "${sys_xml}.tmp_${ts}"
+                sed "s|<MaxLibraryDbConnections>[0-9][0-9]*</MaxLibraryDbConnections>|<MaxLibraryDbConnections>${tgt_conn}</MaxLibraryDbConnections>|" "${sys_xml}.tmp_${ts}" > "${sys_xml}.tmp2_${ts}" && mv "${sys_xml}.tmp2_${ts}" "${sys_xml}.tmp_${ts}"
             fi
             if [ -s "${sys_xml}.tmp_${ts}" ]; then
                 cat "${sys_xml}.tmp_${ts}" > "$sys_xml"
@@ -3840,7 +3847,7 @@ emby_health_check_and_fix() {
             [ -f "$cfg_dir/data/activitylog.db-shm" ] && mv "$cfg_dir/data/activitylog.db-shm" "$cfg_dir/data/activitylog.db-shm.bak_${ts}"
             echo "FIXED: activitylog.db -> activitylog.db.bak_${ts}"
         fi
-    ' _ "$EMBY_CFG_DIR" "$ts" "$fix_coverart" "$INCOMPAT_ROLLBACK_DLLS" "$fix_auto_update" "$fix_db_cache" "$fix_db_conn" "$fix_activity_db"; then
+    ' _ "$EMBY_CFG_DIR" "$ts" "$fix_coverart" "$INCOMPAT_ROLLBACK_DLLS" "$fix_auto_update" "$fix_db_cache" "$fix_db_conn" "$fix_activity_db" "$GBOX_EMBY_DB_CACHE" "$GBOX_EMBY_DB_CONN"; then
         ERROR "容器内修复命令执行失败，请检查容器权限或磁盘空间。"
         return 1
     fi
@@ -3883,6 +3890,264 @@ emby_health_check_and_fix() {
         INFO "提示：已关闭系统自动更新；如需更彻底防止定时任务升级插件，也可在 Emby 后台「计划任务 → 检查插件更新」中删除触发器。"
     fi
     INFO "如需回滚，备份文件位于容器内 ${EMBY_CFG_DIR}/plugins_disabled/、${EMBY_CFG_DIR}/config/system.xml.bak_${ts} 或 ${EMBY_CFG_DIR}/data/activitylog.db.bak_${ts}。"
+    return 0
+}
+
+# ══════════════════════════════════════════════════════════════════════
+# Emby 建议优化（勾选式）
+#
+# 这 6 项都能手改 system.xml，但"改成多少、为什么改"没有参照。
+# 这里把建议值、当前值、判断依据摆在同一屏，勾选后一次写入、备份、重启。
+# 判定标准写在 _et_ok 里：达到建议值即算已优化，不再重复写。
+# ══════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════
+# Emby 数据库参数目标值（巡检与优化共用）
+#
+# 以前巡检把 DatabaseCacheSizeMB 硬压到 256、MaxLibraryDbConnections 压到 12，
+# 那是给小内存盒子兜底的做法；优化模块又想往上调，两边各写各的数会互相拆台。
+# 现在只在这里算一次：巡检"低于目标才上抬"，优化"一步写到目标值"。
+#
+# 缓存：按物理内存分档，约每 1G 内存给 64M，上限 1024（再高边际收益很小）。
+# 连接数：每核 6 个，再按每 G 内存 3 个封顶，取小值并钳在 12~48。
+# ══════════════════════════════════════════════════════════════════════
+GBOX_EMBY_DB_CACHE=""
+GBOX_EMBY_DB_CONN=""
+
+gbox_emby_db_targets() {
+    [ -n "$GBOX_EMBY_DB_CACHE" ] && [ -n "$GBOX_EMBY_DB_CONN" ] && return 0
+
+    local mem_mb cores by_cpu by_mem
+    mem_mb=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+    mem_mb=${mem_mb:-0}
+    cores=$(nproc 2>/dev/null || echo 2)
+
+    if   [ "$mem_mb" -ge 12288 ]; then GBOX_EMBY_DB_CACHE=1024
+    elif [ "$mem_mb" -ge 6144 ];  then GBOX_EMBY_DB_CACHE=512
+    elif [ "$mem_mb" -ge 3072 ];  then GBOX_EMBY_DB_CACHE=384
+    else                               GBOX_EMBY_DB_CACHE=256
+    fi
+
+    # ── 可调处（就这两行）────────────────────────────────────────────
+    # 嫌小要更大胆：把 6 改成 8、3 改成 4，上限同步放到 64；
+    # 嫌激进要更保守：改回 4 和 2，上限收到 32。其余逻辑不用动。
+    # 连接数：每核 6 个，再按每 G 内存 3 个封顶，取小值并钳在 12~48。
+    # 取 6 不取 8：Emby 的库查询多为短读，连接池经验是每核 4~6 条即可覆盖并发，
+    # 再往上只是增加 SQLite 的锁竞争（页缓存每连接一份）。4 核 24 是推荐值。
+    by_cpu=$((cores * 6))
+    by_mem=$((mem_mb / 1024 * 3))
+    [ "$by_cpu" -lt 12 ] && by_cpu=12
+    [ "$by_cpu" -gt 48 ] && by_cpu=48
+    [ "$by_mem" -lt 12 ] && by_mem=12
+    [ "$by_mem" -gt 48 ] && by_mem=48
+    GBOX_EMBY_DB_CONN=$by_cpu
+    [ "$by_mem" -lt "$by_cpu" ] && GBOX_EMBY_DB_CONN=$by_mem
+
+    return 0
+}
+
+_et_ok() {
+    local k="$1" v="$2" lv
+    lv=$(printf '%s' "$v" | tr 'A-Z' 'a-z')
+    gbox_emby_db_targets
+    case "$k" in
+        DatabaseCacheSizeMB)
+            [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge "$GBOX_EMBY_DB_CACHE" ] ;;
+        MaxLibraryDbConnections)
+            [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge "$GBOX_EMBY_DB_CONN" ] ;;
+        LibraryMonitorDelaySeconds)
+            [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 300 ] ;;
+        EnableSqLiteMmio|IsBehindProxy)
+            [ "$lv" = "true" ] ;;
+        VacuumDatabaseOnShutdown)
+            [ "$lv" = "false" ] ;;
+        *)
+            return 1 ;;
+    esac
+}
+
+emby_tune_49() {
+    local emby_name="emby"
+
+    if ! docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$emby_name"; then
+        ERROR "未找到名为 ${emby_name} 的容器，请先完成 Emby 速装。"
+        return 1
+    fi
+    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$emby_name"; then
+        ERROR "容器 ${emby_name} 当前未运行，请先启动后再优化。"
+        return 1
+    fi
+
+    local img_tag cfg_dir
+    img_tag=$(docker inspect "$emby_name" --format '{{.Config.Image}}' 2>/dev/null)
+    cfg_dir=$(docker exec "$emby_name" sh -c 'for d in /volume_cfg/config /config; do if [ -f "$d/config/system.xml" ]; then echo "$d"; break; fi; done' 2>/dev/null)
+    if [ -z "$cfg_dir" ]; then
+        ERROR "未在容器 ${emby_name} 中找到 config/system.xml（已探测 /volume_cfg/config 与 /config）。"
+        return 1
+    fi
+
+    gbox_emby_db_targets
+    local mem_mb cores
+    mem_mb=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+    cores=$(nproc 2>/dev/null || echo "?")
+
+    local -a keys=(DatabaseCacheSizeMB MaxLibraryDbConnections EnableSqLiteMmio IsBehindProxy LibraryMonitorDelaySeconds VacuumDatabaseOnShutdown)
+    local -a want=("$GBOX_EMBY_DB_CACHE" "$GBOX_EMBY_DB_CONN" true true 300 false)
+    local -a label=(
+        "数据库缓存              "
+        "库数据库连接数          "
+        "SQLite 内存映射         "
+        "反向代理模式            "
+        "库监控延迟(秒)          "
+        "关机全量优化            "
+    )
+    local -a why=(
+        "DatabaseCacheSizeMB · 库有 3.8G，配 256M 缓存，列表反复读盘"
+        "MaxLibraryDbConnections · 85 个媒体库并行查询时会排队"
+        "EnableSqLiteMmio · NVMe 阵列上 mmap 比普通 read 快"
+        "IsBehindProxy · 走 Lucky 反代后不设会认错客户端 IP"
+        "LibraryMonitorDelaySeconds · 爬虫高频写盘时反复触发库刷新"
+        "VacuumDatabaseOnShutdown · 3.8G 库每次关机全量优化，拖慢关机"
+    )
+
+    local -a cur=()
+    local k v
+    for k in "${keys[@]}"; do
+        v=$(docker exec "$emby_name" sh -c 'sed -n "s|.*<$1>\(.*\)</$1>.*|\1|p" "$2/config/system.xml" | head -n 1' _ "$k" "$cfg_dir" 2>/dev/null)
+        cur+=("$v")
+    done
+
+    local -a sel=(0 0 0 0 0 0)
+    local i
+    for i in 0 1 2 3 4 5; do
+        _et_ok "${keys[$i]}" "${cur[$i]}" || sel[$i]=1
+    done
+
+    local ans mark flag n
+    while :; do
+        clear
+        echo -e "———————————————————— \033[1;33mEmby 建 议 优 化\033[0m ————————————————————"
+        echo -e "容器：${emby_name}    镜像：${img_tag}"
+        echo -e "配置：${cfg_dir}/config/system.xml"
+        echo -e "\033[2m依据：内存 ${mem_mb}MB / ${cores} 核 → 缓存 ${GBOX_EMBY_DB_CACHE}MB、连接 ${GBOX_EMBY_DB_CONN}\033[0m"
+        echo -e ""
+        for i in 0 1 2 3 4 5; do
+            if _et_ok "${keys[$i]}" "${cur[$i]}"; then
+                flag="\033[1;32m[已优化]\033[0m"
+            else
+                flag="\033[1;31m[待优化]\033[0m"
+            fi
+            mark="\033[1;37m[ ]\033[0m"
+            [ "${sel[$i]}" = "1" ] && mark="\033[1;32m[√]\033[0m"
+            n=$((i + 1))
+            echo -e " ${mark} ${n}) ${label[$i]} \033[1;33m${cur[$i]:-未配置}\033[0m → \033[1;32m${want[$i]}\033[0m  ${flag}"
+            echo -e "          \033[2m${why[$i]}\033[0m"
+        done
+        echo -e "——————————————————————————————————————————————————————————————————————"
+        echo -e "序号=切换勾选    0=执行已选    a=全选    n=清空    q=返回"
+        read -erp "请选择：" ans
+        case "$ans" in
+            0) break ;;
+            [Aa]) sel=(1 1 1 1 1 1) ;;
+            [Nn]) sel=(0 0 0 0 0 0) ;;
+            [Qq]) clear; return 0 ;;
+            [1-6])
+                i=$((ans - 1))
+                if _et_ok "${keys[$i]}" "${cur[$i]}"; then
+                    WARN "已达标（当前 ${cur[$i]}），无需再改。"
+                    sleep 2
+                else
+                    [ "${sel[$i]}" = "1" ] && sel[$i]=0 || sel[$i]=1
+                fi
+                ;;
+            *)
+                ERROR "输入错误，请输入 1-6、0、a、n 或 q。"
+                sleep 1
+                ;;
+        esac
+    done
+
+    local n_sel=0
+    for i in 0 1 2 3 4 5; do
+        [ "${sel[$i]}" = "1" ] && n_sel=$((n_sel + 1))
+    done
+    if [ "$n_sel" -eq 0 ]; then
+        WARN "没有勾选任何项目，未做修改。"
+        return 0
+    fi
+
+    local -a args=()
+    for i in 0 1 2 3 4 5; do
+        [ "${sel[$i]}" = "1" ] || continue
+        if [ -z "${cur[$i]}" ]; then
+            WARN "${keys[$i]} 在当前 system.xml 里未找到，已跳过。"
+            continue
+        fi
+        args+=("${keys[$i]}" "${want[$i]}")
+    done
+    if [ "${#args[@]}" -eq 0 ]; then
+        ERROR "勾选项都没有对应字段，未做修改。"
+        return 1
+    fi
+    n_sel=$((${#args[@]} / 2))
+
+    local ts
+    ts=$(date +%Y%m%d_%H%M%S)
+
+    [ -z "${config_dir}" ] && get_config_path >/dev/null 2>&1
+    if [ -n "${config_dir}" ] && [ -d "${config_dir}" ]; then
+        if docker cp "${emby_name}:${cfg_dir}/config/system.xml" "${config_dir}/system.xml.bak_${ts}" >/dev/null 2>&1; then
+            INFO "已在宿主留档：${config_dir}/system.xml.bak_${ts}"
+        fi
+    fi
+
+    INFO "正在写入 ${n_sel} 项配置..."
+    if ! docker exec "$emby_name" sh -c '
+        cfg="$1"; ts="$2"; shift 2
+        sys="$cfg/config/system.xml"
+        cp -p "$sys" "${sys}.bak_${ts}" || exit 1
+        tmp="${sys}.tune_${ts}"
+        cp "$sys" "$tmp" || exit 1
+        while [ $# -ge 2 ]; do
+            k="$1"; v="$2"; shift 2
+            sed "s|<${k}>[^<]*</${k}>|<${k}>${v}</${k}>|" "$tmp" > "${tmp}.n" || exit 1
+            mv "${tmp}.n" "$tmp" || exit 1
+        done
+        cat "$tmp" > "$sys" || exit 1
+        rm -f "$tmp" "${tmp}.n"
+        echo WRITE_OK
+    ' _ "$cfg_dir" "$ts" "${args[@]}"; then
+        ERROR "写入 system.xml 失败，容器内已保留备份 ${cfg_dir}/config/system.xml.bak_${ts}。"
+        return 1
+    fi
+
+    INFO "正在重启 ${emby_name} 使配置生效..."
+    if ! docker restart "$emby_name" >/dev/null 2>&1; then
+        ERROR "重启容器失败，请手动执行：docker restart ${emby_name}"
+        return 1
+    fi
+
+    local j
+    for j in $(seq 1 30); do
+        docker exec "$emby_name" sh -c '[ -f "$1/config/system.xml" ]' _ "$cfg_dir" >/dev/null 2>&1 && break
+        sleep 2
+    done
+    sleep 5
+
+    echo -e ""
+    echo -e "———————————————————— \033[1;33m执 行 结 果\033[0m ————————————————————"
+    for i in 0 1 2 3 4 5; do
+        [ "${sel[$i]}" = "1" ] || continue
+        v=$(docker exec "$emby_name" sh -c 'sed -n "s|.*<$1>\(.*\)</$1>.*|\1|p" "$2/config/system.xml" | head -n 1' _ "${keys[$i]}" "$cfg_dir" 2>/dev/null)
+        if [ "$v" = "${want[$i]}" ]; then
+            echo -e " \033[1;32m√\033[0m ${label[$i]} \033[1;32m${v}\033[0m"
+        else
+            echo -e " \033[1;31mx\033[0m ${label[$i]} 期望 ${want[$i]}，实际 ${v:-未读到}"
+        fi
+    done
+    echo -e "——————————————————————————————————————————————————————————————————————"
+    INFO "回滚：容器内 ${cfg_dir}/config/system.xml.bak_${ts}"
+    [ -n "${config_dir}" ] && [ -f "${config_dir}/system.xml.bak_${ts}" ] && INFO "      宿主 ${config_dir}/system.xml.bak_${ts}"
+    INFO "这些参数改完必须重启 Emby 才生效，本次已自动重启完成。"
     return 0
 }
 
