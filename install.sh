@@ -492,9 +492,12 @@ setup_gh_base() {
     rm -rf "$tmpd"
 
     if [ -z "$ranked" ]; then
+        # GH_BASE 仍给一个前缀兜底，保证下载脚本本身还有机会
+        # 但 GH_PROXY_VALUE 必须留空：探测失败的站套到主脚本所有 GitHub 请求上，
+        # 会把本来直连能通的请求也一起拖死（v0.1.10 修）
         WARN "加速站探测全部未通过，但仍会逐个尝试（不再直接放弃）"
         GH_BASE="${GH_ACCELS[0]}/${_raw_base}"
-        GH_PROXY_VALUE="${GH_ACCELS[0]}/"
+        GH_PROXY_VALUE=""
         echo ""
         return 1
     fi
@@ -710,15 +713,17 @@ if [ $download_success -eq 1 ] && [ $utils_success -eq 1 ] && [ $sync_success -e
     export GBOX_NET_READY=1
     export GBOX_GH_DIRECT=$GITHUB_OK
     export skip_choose_mirror="Y"
-    export gh_proxy="$GH_PROXY_VALUE"
+    [ -n "$GH_PROXY_VALUE" ] && export gh_proxy="$GH_PROXY_VALUE"
 
     echo -e "${INFO} 第五步：启动主程序"
     echo ""
     # 行内变量前缀再传一遍：即使上层 export 因 sudo/子 shell 丢失也能生效
+    _ghp_env=""
+    [ -n "$GH_PROXY_VALUE" ] && _ghp_env="gh_proxy=$GH_PROXY_VALUE"
     GBOX_NET_READY=1 \
     GBOX_GH_DIRECT=$GITHUB_OK \
     skip_choose_mirror="Y" \
-    gh_proxy="$GH_PROXY_VALUE" \
+    $_ghp_env \
     bash "${GBOX_TMP}/xy_ailg.sh" "$@"
 else
     ERROR "脚本下载失败，请检查网络连接后重试！"

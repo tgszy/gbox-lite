@@ -5,6 +5,67 @@
 
 ---
 
+## v0.1.10
+
+按用户逐条批示修 P0 / P2 / P3 / P5 四项，P4（aria2 `-x6`）维持与 Ailg 原版一致不动。
+
+### P0 · pg / zx 解压失败（`unzip ... exit code 9`）
+
+**病根**：g-box 里的 Java 面板下载 `pg.zip` / `zx.zip` 时自带 4 个加速站（`ghproxy.cc`、`gh-proxy.llyke.com`、`gh-proxy.com`、`cors.zme.ink`），国内全挂，最后裸连 `releases` 磨了 1 小时 37 分仍是半截垃圾——落地 `/data/pg.zip` = 41,943,040 B（正好 40 MiB 整），`unzip -t` 报 `may be a plain executable, not an archive`，于是 `Failed to extract /www/data/pg.zip with exit code 9`。
+
+**治法（双保险，都在宿主机侧，不改镜像）**：
+
+1. **预取**：新增 `ensure_pg_zx()`，容器启动前由宿主机把两个 zip 下好并用 `unzip -t` 验过，直接放到 `/www/data` 与 `/data` 两处，容器起来只需解压。失败只降级不中断安装。
+2. **注入 JVM 代理**：新增 `_build_java_proxy_opts()`，把 `proxy.txt` 里的局域网代理翻译成 `-Dhttp.proxyHost/-Dhttp.proxyPort/-Dhttps.proxyHost/-Dhttps.proxyPort/-Dhttp.nonProxyHosts`，以 `JAVA_TOOL_OPTIONS` 注入 g-box。Java 不读 `HTTP_PROXY` 环境变量，只认这套系统属性。
+
+> 用户问的"容器环境变量怎么写局域网代理"，答案就是第二条：`JAVA_TOOL_OPTIONS`，而不是 `HTTP_PROXY`。
+
+**踩到两个必须动态处理的坑**：`releases/latest` 的 tag 拿得到，但 asset 名两个仓库规律不一致——
+
+- pg：仓库 `power721/pg`，文件 `pg.20261213-1025.zip`（有点）
+- zx：仓库 `power721/ZX`（大写），文件 `zx20261214-2202.zip`（**没有点**）
+
+硬拼文件名必 404，故改为从 `releases/expanded_assets/<tag>` 页面抓真实路径。tag 本身走「302 目标 + `releases.atom`」双路，避开 GitHub API 未认证 60 次/小时的限流。
+
+### P2 · 删除自建加速站，修全失败时的污染
+
+- 删掉 `xy_utils.sh` 里的 `user_proxy="https://gh.gbox.us.kg/"` 及其入列语句。
+- `install.sh` 加速站全探测失败时，`GH_PROXY_VALUE` 由「强行指向 `GH_ACCELS[0]`」改为**留空**，并改为条件 `export`。原来那个失败站会被套到主脚本所有 GitHub 请求上，把本来直连能通的也一起拖死。
+
+### 连带修掉：直连模式下 `gh_curl` 会拼死链
+
+`gh_proxy` 用 `https://` 表示"直连"，但 `gh_curl` 直接做 `"${proxy}${url}"` 字符串拼接，结果是 `https://https://github.com/…`。同一个坑在 `check_proxy_health`（从 `gh_proxy.txt` 读回 `https://` 时）也踩。两处都加了「`https://` 视为空前缀」的处理。
+
+这是 P2 的必经配套：P2 的目标就是让"全失败→退回直连"这条路真的能走通。
+
+### P3 · 代理校验改测真正需要翻的域名
+
+`check_lan_proxy()` 原来测 `https://data.xiaoya.pro/version.txt`——这是国内域名，带分流规则的代理（v2raya / Clash）永远直连通过，校验必然假阳性。改测 `https://raw.githubusercontent.com/xiaoyaliu00/data/main/version.txt`，正则不变。
+
+### P5 · 镜像更新增加版本对比
+
+`update_ailg()` 原来的判定有个危险分支：`[ -z "$local_sha" ] && [ -z "$remote_sha" ]` 在两值皆空时**反而进入"更新"分支**，会 `docker rmi` 掉本地可用镜像再 `pull`；拉不到就只剩回滚。改成三路明确判定：
+
+| 情况 | 行为 |
+|---|---|
+| 拉不到远端 tag | 明确报「镜像更新失败（本地镜像保持不变）」，`return 1`，**不删本地镜像** |
+| 本地 sha == 远端 sha 且镜像存在 | 报「本地已是最新版本（`<sha12>`），无需更新」，`return 0` |
+| 远端有新 tag | 打印 `旧 → 新` 后照常拉取，失败回滚旧镜像 |
+
+### P1 · 顺带修正代理说明文案
+
+`ask_proxy_config` 与注释块原来承诺"容器内 `/entrypoint.sh` 会读 `/data/proxy.txt` 导出 `HTTP_PROXY`"。实测：容器是 Alpine + BusyBox，busybox wget **只认小写 `http_proxy`**，大写完全无效；即便给小写，对 https 目标也会被代理回 `503`。文案改为事实描述，并说明 `proxy.txt` 现在还有第二个消费方（`JAVA_TOOL_OPTIONS`）。
+
+### 验证记录
+
+- `bash -n` 三个文件全过。
+- tag 获取连测 3 轮稳定：`pg=20261213-1025`、`zx=20261214-2202`。
+- asset 路径抓取正确；两个 URL 实测 `-r 0-1048575` 均返回 `206` + 真 zip 魔数。
+- `ensure_pg_zx` 单测：`config_dir` 未设时安全跳过；1 MB 损坏 zip 被识别并删除；取不到 tag 时降级不中断。
+- `_build_java_proxy_opts` 对 `http://192.168.0.111:20171` 输出正确的 5 个 `-D` 参数；无 `proxy.txt` 时输出空。
+
+---
+
 ## v0.1.9
 
 ### 真凶：shell 里的代理变量把本机请求也代理了

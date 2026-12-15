@@ -706,54 +706,28 @@ update_ailg() {
         done
     fi
 
-    if [ "$local_sha" != "$remote_sha" ] || { [ -z "$local_sha" ] && [ -z "$remote_sha" ]; } || ! docker inspect "${update_img}" &>/dev/null; then
-        docker rmi "${update_img}" > /dev/null 2>&1
-        
-        retries=0
-        max_retries=3
-        update_success=false
-        
-        while [ $retries -lt $max_retries ]; do
-            if docker_pull "${update_img}"; then
-                INFO "${update_img} 镜像拉取成功！"
-                update_success=true
-                break
+    # ── 版本判定（v0.1.10 起）──────────────────────────────────────────
+    # 原则：拿不到远端 tag 就明确失败，绝不因为"无法判断"去删掉本地可用镜像。
+    if [ -z "${remote_sha}" ]; then
+        ERROR "无法获取 ${update_img} 的远端版本号，镜像更新失败（本地镜像保持不变）"
+        WARN "请检查网络或镜像仓库可达性后重试，本次继续使用本地已有版本"
+        docker rmi "${update_img}_old" > /dev/null 2>&1
+        if [ $containers_count -gt 0 ] && [ -f "$containers_info_file" ]; then
+            if command -v jq &> /dev/null && [[ "$containers_info_file" == *".json" ]]; then
+                restore_containers "$containers_info_file" "${update_img}"
             else
-                WARN "${update_img} 镜像拉取失败，正在进行第 $((retries + 1)) 次重试..."
-                retries=$((retries + 1))
+                restore_containers_simple "$containers_info_file" "${update_img}"
             fi
-        done
-        
-        if [ "$update_success" = true ]; then
-            INFO "镜像更新成功，准备恢复容器..."
-            docker rmi "${update_img}_old" > /dev/null 2>&1
-            
-            if [ $containers_count -gt 0 ] && [ -f "$containers_info_file" ]; then
-                if command -v jq &> /dev/null && [[ "$containers_info_file" == *".json" ]]; then
-                    restore_containers "$containers_info_file" "${update_img}"
-                else
-                    restore_containers_simple "$containers_info_file" "${update_img}"
-                fi
-            fi
-            
-            return 0
-        else
-            ERROR "${update_img} 镜像拉取失败，已达到最大重试次数！将回滚到旧版本..."
-            docker tag "${update_img}_old" "${update_img}" > /dev/null 2>&1
-            
-            if [ $containers_count -gt 0 ] && [ -f "$containers_info_file" ]; then
-                if command -v jq &> /dev/null && [[ "$containers_info_file" == *".json" ]]; then
-                    restore_containers "$containers_info_file" "${update_img}"
-                else
-                    restore_containers_simple "$containers_info_file" "${update_img}"
-                fi
-            fi
-            
-            docker rmi "${update_img}_old" > /dev/null 2>&1
-            return 1
         fi
-    else
-        INFO "${update_img} 镜像已是最新版本，无需更新！"
+        return 1
+    fi
+
+    local local_short="${local_sha:0:12}"
+    local remote_short="${remote_sha:0:12}"
+    [ -z "$local_short" ] && local_short="无"
+
+    if [ -n "${local_sha}" ] && [ "${local_sha}" = "${remote_sha}" ] && docker inspect "${update_img}" &>/dev/null; then
+        INFO "${update_img} 本地已是最新版本（${remote_short}），无需更新！"
         docker rmi "${update_img}_old" > /dev/null 2>&1
         if [ $containers_count -gt 0 ] && [ -f "$containers_info_file" ]; then
             if command -v jq &> /dev/null && [[ "$containers_info_file" == *".json" ]]; then
@@ -763,6 +737,53 @@ update_ailg() {
             fi
         fi
         return 0
+    fi
+
+    INFO "发现新版本：${local_short} → ${remote_short}，开始更新 ${update_img}..."
+    docker rmi "${update_img}" > /dev/null 2>&1
+
+    retries=0
+    max_retries=3
+    update_success=false
+
+    while [ $retries -lt $max_retries ]; do
+        if docker_pull "${update_img}"; then
+            INFO "${update_img} 镜像拉取成功！"
+            update_success=true
+            break
+        else
+            WARN "${update_img} 镜像拉取失败，正在进行第 $((retries + 1)) 次重试..."
+            retries=$((retries + 1))
+        fi
+    done
+
+    if [ "$update_success" = true ]; then
+        INFO "镜像更新成功，准备恢复容器..."
+        docker rmi "${update_img}_old" > /dev/null 2>&1
+
+        if [ $containers_count -gt 0 ] && [ -f "$containers_info_file" ]; then
+            if command -v jq &> /dev/null && [[ "$containers_info_file" == *".json" ]]; then
+                restore_containers "$containers_info_file" "${update_img}"
+            else
+                restore_containers_simple "$containers_info_file" "${update_img}"
+            fi
+        fi
+
+        return 0
+    else
+        ERROR "${update_img} 镜像拉取失败，已达到最大重试次数！将回滚到旧版本..."
+        docker tag "${update_img}_old" "${update_img}" > /dev/null 2>&1
+
+        if [ $containers_count -gt 0 ] && [ -f "$containers_info_file" ]; then
+            if command -v jq &> /dev/null && [[ "$containers_info_file" == *".json" ]]; then
+                restore_containers "$containers_info_file" "${update_img}"
+            else
+                restore_containers_simple "$containers_info_file" "${update_img}"
+            fi
+        fi
+
+        docker rmi "${update_img}_old" > /dev/null 2>&1
+        return 1
     fi
 }
 
@@ -2077,6 +2098,8 @@ check_dockerhub_direct() {
 
 check_proxy_health() {
     local proxy_url="$1"
+    # 从 gh_proxy.txt 读回来的 "https://" 是直连标记，不能当前缀拼
+    [ "$proxy_url" = "https://" ] && proxy_url=""
     local test_url="${proxy_url}https://raw.githubusercontent.com/octocat/Hello-World/master/README"
     local content="" i
 
@@ -2155,7 +2178,6 @@ setup_gh_proxy() {
         "https://github.tbedu.top/"
         "https://tvv.tw/"
     )
-    local user_proxy="https://gh.gbox.us.kg/"
 
     local country=""
     local ipv6_address=""
@@ -2173,7 +2195,6 @@ setup_gh_proxy() {
             INFO "网络环境检测失败，按国内网络处理，启用GitHub加速"
         fi
         proxy_list+=("${free_proxies[@]}")
-        [ -n "$user_proxy" ] && proxy_list+=("$user_proxy")
         proxy_list+=("https://")
     else
         INFO "非国内网络，GitHub 直连"
@@ -2211,7 +2232,9 @@ setup_gh_proxy() {
 # 统一的 GitHub 下载入口：自动套用当前加速站
 gh_curl() {
     local url="$1"; shift
-    local proxy="${gh_proxy:-https://}"
+    local proxy="${gh_proxy:-}"
+    # gh_proxy 用 "https://" 表示直连，直接拼会得到 https://https://… 的死链（v0.1.10 修）
+    [ "$proxy" = "https://" ] && proxy=""
     case "$url" in
         https://github.com/*|https://raw.githubusercontent.com/*|https://objects.githubusercontent.com/*|https://gist.githubusercontent.com/*|https://codeload.github.com/*)
             curl -sSLf --max-time 60 "${proxy}${url}" "$@" ;;

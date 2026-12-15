@@ -2518,10 +2518,24 @@ function user_gbox() {
     ask_proxy_config
 
     mkdir -p "$config_dir/data"
+
+    # 先把 pg.zip / zx.zip 备好，避免容器内 Java 裸连 GitHub 半途而废
+    ensure_pg_zx
+
+    # 让容器内的 Java 也走局域网代理（Java 不读 HTTP_PROXY，需 JVM 系统属性）
+    local -a java_proxy_args=()
+    local _jvm_opts
+    _jvm_opts=$(_build_java_proxy_opts)
+    if [ -n "$_jvm_opts" ]; then
+        java_proxy_args=(-e "JAVA_TOOL_OPTIONS=${_jvm_opts}")
+        INFO "已为 g-box 注入 Java 代理参数：${_jvm_opts}"
+    fi
+
     docker run -d --name=g-box --net=host \
         -v "$config_dir":/data \
         -v "$config_dir/data":/www/data \
         --restart=always \
+        ${java_proxy_args[@]+"${java_proxy_args[@]}"} \
         $extra_volumes \
         ailg/g-box:hostmode
 
@@ -2549,13 +2563,175 @@ function user_gbox() {
 
 
 # ── 小雅启动文件下载代理 ──────────────────────────────────────────────────────
-# 容器内 /entrypoint.sh 会读取 /data/proxy.txt（宿主机即 <配置目录>/proxy.txt），
-# 存在时导出 HTTP_PROXY / HTTPS_PROXY 并自动排除 *.aliyundrive.com。
-# 注意：只影响 wget/curl 这类 shell 下载，Java 侧的网盘请求不读这两个变量。
+# proxy.txt（宿主 <配置目录>/proxy.txt ↔ 容器 /data/proxy.txt）有两个消费方：
+#
+# 1) /entrypoint.sh 读它并导出大写 HTTP_PROXY / HTTPS_PROXY。
+#    实测：容器内是 Alpine + BusyBox，busybox wget 只认小写 http_proxy，
+#    大写变量对它完全无效；就算给成小写，对 https 目标也会被代理回 503。
+#    也就是说这条链对"下载 4 个小雅文件"实际上不起作用——真正干活的是
+#    Java 面板，它直连 raw.githubusercontent.com 就能通。
+#
+# 2) 本脚本（v0.1.10 起）把同一地址翻译成 JVM 系统属性，
+#    以 JAVA_TOOL_OPTIONS 注入 g-box 容器，让 Java 侧的 GitHub 请求也走代理，
+#    这是 pg.zip / zx.zip 能下下来的前提。
+# ──────────────────────────────────────────────────────────────────────
+# pg / zx 资源预取（v0.1.10 新增，修 P0）
+#
+# 病根：g-box 里的 Java 面板下载 pg.zip / zx.zip 时自带 4 个 GitHub 加速站，
+# 国内基本全挂，最后裸连 releases 磨上一两个小时，落地是 40 MiB 整的半截垃圾，
+# 于是 unzip 报 exit code 9（= zip 文件不存在/不完整），pg / zx 目录永远是空的。
+#
+# 治法：宿主机先把 zip 下好、用 unzip -t 验过，再交给容器直接解压。
+# 走代理优先，其次 GitHub 加速站，最后直连。失败只降级不中断安装。
+# ──────────────────────────────────────────────────────────────────────
+
+# 取最近一次 release 的 tag。
+# 不用 GitHub API（未认证 60 次/小时，一撞就限流），走两条免限流的路：
+#   ① releases/latest 的 302 目标；② releases.atom 的 <id> 字段
+_gh_latest_tag() {
+    local repo="$1" eff t
+    eff=$(curl -s -o /dev/null -w '%{url_effective}' -L --max-time 25 \
+        "https://github.com/${repo}/releases/latest" 2>/dev/null)
+    case "$eff" in
+        */releases/tag/*) echo "${eff##*/}"; return 0 ;;
+    esac
+    t=$(curl -s --max-time 25 "https://github.com/${repo}/releases.atom" 2>/dev/null \
+        | grep -oE 'Repository/[0-9]+/[^<]+' | head -n1 | sed 's#.*/##')
+    [ -n "$t" ] && { echo "$t"; return 0; }
+    return 1
+}
+
+# 从 release 页面抓真实 asset 路径。
+# 必须动态抓：pg 是 pg.<tag>.zip，zx 是 zx<tag>.zip（没那个点），
+# 而且 zx 的仓库名是大写 ZX —— 硬拼文件名必 404。
+_gh_asset_path() {   # $1=repo $2=tag
+    local repo="$1" tag="$2" p
+    p=$(curl -sL --max-time 25 \
+        "https://github.com/${repo}/releases/expanded_assets/${tag}" 2>/dev/null \
+        | grep -oE 'href="[^"]*/releases/download/[^"]*\.zip"' | head -n1 \
+        | sed -E 's/^href="//; s/"$//')
+    [ -n "$p" ] && echo "$p"
+}
+
+# $1=url $2=输出文件 $3=代理(可空)
+_curl_fetch() {
+    if [ -n "$3" ]; then
+        curl -fL -x "$3" --retry 2 --retry-delay 2 --connect-timeout 15 \
+             --max-time 3600 -o "$2" "$1" 2>/dev/null
+    else
+        curl -fL --retry 2 --retry-delay 2 --connect-timeout 15 \
+             --max-time 3600 -o "$2" "$1" 2>/dev/null
+    fi
+}
+
+ensure_pg_zx() {
+    if [ -z "${config_dir:-}" ]; then
+        WARN "配置目录未就绪，跳过 pg/zx 预取"
+        return 0
+    fi
+    local data_dir="${config_dir}/data"
+    mkdir -p "$data_dir" || return 0
+
+    if ! command -v unzip >/dev/null 2>&1; then
+        WARN "宿主机没有 unzip，跳过 pg/zx 预取（容器内会自行处理）"
+        return 0
+    fi
+
+    local proxy_url=""
+    [ -s "${config_dir}/proxy.txt" ] && \
+        proxy_url=$(head -n1 "${config_dir}/proxy.txt" | tr -d ' \r\n')
+
+    # gh_proxy 用 "https://" 表示直连，这种值不能当加速站前缀拼
+    local accel_prefix=""
+    case "${gh_proxy:-}" in
+        https://?*) accel_prefix="$gh_proxy" ;;
+    esac
+
+    local name repo tag base zip tmp ok cand
+    for name in pg zx; do
+        case "$name" in
+            pg) repo="power721/pg" ;;
+            zx) repo="power721/ZX" ;;
+        esac
+        zip="${data_dir}/${name}.zip"
+
+        if [ -f "$zip" ] && unzip -tq "$zip" >/dev/null 2>&1; then
+            INFO "${name}.zip 已存在且完整，跳过"
+            continue
+        fi
+        if [ -f "$zip" ]; then
+            WARN "${name}.zip 已损坏（$(du -h "$zip" 2>/dev/null | cut -f1)），删除重下"
+            rm -f "$zip"
+        fi
+
+        tag=$(_gh_latest_tag "$repo")
+        if [ -z "$tag" ]; then
+            WARN "取不到 ${repo} 的版本号，跳过 ${name}（相关功能本次不可用）"
+            continue
+        fi
+
+        local apath
+        apath=$(_gh_asset_path "$repo" "$tag")
+        if [ -z "$apath" ]; then
+            WARN "取不到 ${repo} ${tag} 的资源文件名，跳过 ${name}"
+            continue
+        fi
+        base="https://github.com${apath}"
+        tmp="${zip}.part"
+        ok=""
+
+        INFO "${name} 目标版本 ${tag}，开始预取……"
+        local -a cands=("$base")
+        [ -n "$accel_prefix" ] && cands+=("${accel_prefix}${base}")
+        cands+=("https://ghfast.top/${base}" "https://github.tbedu.top/${base}" "https://tvv.tw/${base}")
+        for cand in "${cands[@]}"; do
+            [ -z "$cand" ] && continue
+            rm -f "$tmp"
+            if _curl_fetch "$cand" "$tmp" ""; then ok=1; break; fi
+            if [ -n "$proxy_url" ] && _curl_fetch "$cand" "$tmp" "$proxy_url"; then ok=1; break; fi
+        done
+
+        if [ -n "$ok" ] && unzip -tq "$tmp" >/dev/null 2>&1; then
+            mv -f "$tmp" "$zip"
+            # Java 可能从 /data 或 /www/data 取，两处都放一份
+            cp -f "$zip" "${config_dir}/${name}.zip" 2>/dev/null
+            INFO "✅ ${name}.zip 就绪（$(du -h "$zip" | cut -f1)），校验通过"
+        else
+            rm -f "$tmp"
+            WARN "❌ ${name}.zip 预取失败或校验不通过，${name} 功能本次不可用（不影响 Emby 播放）"
+        fi
+    done
+}
+
+# 把 proxy.txt 里的局域网代理翻译成 JVM 系统属性。
+# Java 不读 HTTP_PROXY 环境变量，只认 -Dhttp.proxyHost 这一套；
+# 用它还能让面板里其他 GitHub 请求一起走通。
+_build_java_proxy_opts() {
+    local proxy_url=""
+    [ -s "${config_dir}/proxy.txt" ] && \
+        proxy_url=$(head -n1 "${config_dir}/proxy.txt" | tr -d ' \r\n')
+    [ -z "$proxy_url" ] && return 0
+
+    local host port
+    host=$(echo "$proxy_url" | sed -E 's#^[a-z]+://##; s#/.*$##; s#:.*$##')
+    port=$(echo "$proxy_url" | sed -E 's#^[a-z]+://##; s#/.*$##' | grep -oE ':[0-9]+$' | tr -d ':')
+    [ -z "$port" ] && port="7890"
+    [ -z "$host" ] && return 0
+
+    # nonProxyHosts 不支持 CIDR，只能用 * 通配；本机与内网段全部直连
+    local nph="localhost|127.*|0.0.0.0|10.*|172.*|192.168.*|*.aliyundrive.com|*.115.com|*.xiaoya.pro|*.fnnas.xx.kg"
+    echo "-Dhttp.proxyHost=${host} -Dhttp.proxyPort=${port} -Dhttps.proxyHost=${host} -Dhttps.proxyPort=${port} -Dhttp.nonProxyHosts=${nph}"
+}
+
+# 校验代理是否"真的能翻"。
+# v0.1.10 起改测 raw.githubusercontent.com —— 代理的用途就是让容器够到 GitHub 那条兜底链，
+# 而 data.xiaoya.pro 是国内域名，带分流规则的代理（v2raya / Clash）永远直连通过，
+# 用它做校验只会得到假阳性。
 check_lan_proxy() {
     local proxy_url="$1"
     local out
-    out=$(curl -s --max-time 12 -x "$proxy_url" "https://data.xiaoya.pro/version.txt" 2>/dev/null)
+    out=$(curl -s --max-time 15 -x "$proxy_url" \
+        "https://raw.githubusercontent.com/xiaoyaliu00/data/main/version.txt" 2>/dev/null)
     echo "$out" | grep -qE '^[0-9]+(\.[0-9]+)+$'
 }
 
@@ -2573,7 +2749,8 @@ ask_proxy_config() {
     INFO "官方源 data.xiaoya.pro 在国内直连常只有 1~2 KB/s，"
     INFO "而容器下载超时只有 10 分钟，往往下不完就失败、回滚旧索引。"
     INFO "如果局域网里有代理（Clash / v2rayN / v2raya 等），可以让这 4 个文件走代理下载。"
-    INFO "${Yellow}只影响这 4 个文件的下载，115 / 阿里云盘的请求不走代理。${NC}"
+    INFO "${Yellow}也会一并交给 g-box 的 Java 面板，用于下载 pg/zx 资源包。${NC}"
+    INFO "${Yellow}115 / 阿里云盘的请求不会走这个代理。${NC}"
     echo ""
 
     if [ -s "$proxy_file" ]; then
