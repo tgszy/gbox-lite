@@ -127,10 +127,20 @@ _gh_probe="${_raw_base}/xy_ailg.sh"
 # 传给 xy_utils.sh 的 check_github_direct，让两处探测用同一个目标、同一套判据
 export GBOX_PROBE_URL="$_gh_probe"
 
+# v0.1.17：逐个拉完整 194KB 实测三遍后留下能用的，按速度排序
+#   gh-proxy.com    130 KB/s  3/3
+#   ghfast.top       78 KB/s  3/3
+#   hk.gh-proxy.com  55 KB/s  3/3
+#   tvv.tw           48 KB/s  3/3
+#   ghproxy.net      32 KB/s  3/3
+# 被淘汰的：github.tbedu.top（0 字节，完全不通）、ghproxy.cfd（返回 77KB 的 HTML 劫持页）、
+#           ghproxy.link（1.5KB 错误页）、gh.con.sh（48 字节）、ghps.cc / gh.llkk.cc / github.moeyy.xyz（503）
 GH_ACCELS=(
+    "https://gh-proxy.com"
     "https://ghfast.top"
+    "https://hk.gh-proxy.com"
     "https://tvv.tw"
-    "https://github.tbedu.top"
+    "https://ghproxy.net"
 )
 
 SCRIPT_FILES=(
@@ -146,6 +156,50 @@ DOCKER_HUB_OK=0
 GITHUB_OK=0
 GH_BASE=""            # 实际用于下载的 scripts 前缀
 GH_PROXY_VALUE="https://"   # 写进 gh_proxy.txt 的值
+
+# 局域网 / 本机代理：让脚本下载也走它。
+# 实测（NAS + v2raya 20171）：同一条 GitHub raw，走代理 0.6s，直连 8.6s，差 14 倍。
+# 来源优先级：GBOX_LAN_PROXY > 现有 http_proxy 环境变量 > 已装 G-Box 的 proxy.txt
+LAN_PROXY=""
+_detect_lan_proxy() {
+    local p d
+    if [ -n "${GBOX_LAN_PROXY:-}" ]; then LAN_PROXY="${GBOX_LAN_PROXY}"; return 0; fi
+    for p in "${https_proxy:-}" "${http_proxy:-}" "${HTTPS_PROXY:-}" "${HTTP_PROXY:-}"; do
+        if [ -n "$p" ]; then LAN_PROXY="$p"; return 0; fi
+    done
+    for d in "${GBOX_CFG_DIR:-}" /vol1/1000/xiaoya/gbox "${HOME}/xiaoya/gbox" /volume1/docker/xiaoya/gbox; do
+        if [ -n "$d" ] && [ -s "${d}/proxy.txt" ]; then
+            LAN_PROXY=$(head -n1 "${d}/proxy.txt" 2>/dev/null | tr -d ' \r\n')
+            [ -n "$LAN_PROXY" ] && return 0
+        fi
+    done
+    LAN_PROXY=""
+    return 1
+}
+
+# 源标识 → 实际 URL 前缀 / 要用的代理
+#   D  直连（--noproxy '*'）       → $_raw_base
+#   P  走局域网代理（-x $LAN_PROXY）→ $_raw_base
+#   http(s)://…  加速站前缀，也可能是 XY_INSTALL_BASE 给的完整前缀
+# 一律显式给 --noproxy 或 -x，不让宿主 shell 里的 http_proxy 悄悄污染测速结果。
+_src_url() {
+    local s="${1%/}"
+    case "$s" in
+        D|P) echo "$_raw_base" ;;
+        *raw.githubusercontent.com*) echo "$s" ;;
+        *) echo "${s}/${_raw_base}" ;;
+    esac
+}
+_src_proxy() {
+    [ "$1" = "P" ] && echo "$LAN_PROXY"
+}
+_src_label() {
+    case "$1" in
+        D) echo "直连" ;;
+        P) echo "局域网代理 ${LAN_PROXY}" ;;
+        *) echo "$1" ;;
+    esac
+}
 
 # ————————————————————————————————————————————————————————————————————————————
 # 显示工具
@@ -174,37 +228,29 @@ _clear_line() {
 # ————————————————————————————————————————————————————————————————————————————
 
 # Docker Hub：401 是未认证的正常响应，同样代表可达
+# 只探一次：Docker Hub 通不通不影响脚本下载，多试几次纯属浪费启动时间
 probe_dockerhub() {
-    local try=1 code
-    while [ $try -le 2 ]; do
-        code=$(curl -s -o /dev/null -w '%{http_code}' \
-            --connect-timeout 5 --max-time 9 \
-            "https://registry-1.docker.io/v2/" 2>/dev/null)
-        case "$code" in
-            200|401) return 0 ;;
-        esac
-        try=$((try + 1))
-    done
+    local code
+    code=$(curl -s -o /dev/null -w '%{http_code}' \
+        --connect-timeout 4 --max-time 6 \
+        "https://registry-1.docker.io/v2/" 2>/dev/null)
+    case "$code" in
+        200|401) return 0 ;;
+    esac
     return 1
 }
 
 # GitHub：15 秒内把真实脚本拉到 >100KB 才算通，3 次里至少 2 次达标
 # 只认 200；301/302 常是被劫持或运营商插页
 probe_github() {
-    local try=1 ok=0 bad=0 out code size
-    while [ $try -le 3 ]; do
+    local try=1 out code size
+    while [ $try -le 2 ]; do
         out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
-            --connect-timeout 6 --max-time 12 "$_gh_probe" 2>/dev/null)
+            --connect-timeout 5 --max-time 10 "$_gh_probe" 2>/dev/null)
         code="${out%%|*}"
         size="${out##*|}"
         if [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 100000 ] 2>/dev/null; then
-            ok=$((ok + 1))
-            bad=0
-            [ $ok -ge 2 ] && return 0      # 两连成 → 直连稳定，立即返回
-        else
-            ok=0
-            bad=$((bad + 1))
-            [ $bad -ge 2 ] && return 1     # 两连败 → 判死，不再耗第三次
+            return 0                        # 一次成即认定直连可用
         fi
         try=$((try + 1))
     done
@@ -299,7 +345,8 @@ setup_docker_mirrors() {
         return 0
     fi
 
-    echo -e "${INFO} 第二步：Docker Hub 直连不通，开始测速镜像源（共 ${#DOCKER_MIRRORS[@]} 个）"
+    echo -e "${INFO} Docker Hub 直连不通，开始测速镜像源（共 ${#DOCKER_MIRRORS[@]} 个）"
+    echo -e "      ${Font}这一步只影响后面拉 Emby 镜像，脚本本身照常使用${Font}"
     echo ""
 
     local tmpd="${GBOX_TMP}/.gbx_mir_$$"
@@ -356,22 +403,51 @@ setup_docker_mirrors() {
     echo ""
 
     # 前两名做真实拉取验证；没有 docker 环境时按速度直接取
+    # 串行验证最坏 3×60s=180s 且卡在下载脚本之前，改成前 3 名并行、各自 20 秒封顶
     local picked=()
     if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-        echo -e "${INFO} 正在做真实拉取验证（最多测前 3 名）"
-        local tries=0
+        echo -e "${INFO} 正在做真实拉取验证（前 3 名并行，最多 20 秒）"
+        local -a cand=() vpids=() p
+        local m
         while IFS= read -r m; do
             [ -z "$m" ] && continue
-            [ ${#picked[@]} -ge 2 ] && break
-            [ $tries -ge 3 ] && break
-            tries=$((tries + 1))
-            printf "\r\033[2K  验证 %s ……（第 %d 个）" "$m" "$tries"
-            if timeout 60 docker pull "${m}/library/hello-world:latest" >/dev/null 2>&1; then
+            cand+=("$m")
+            [ ${#cand[@]} -ge 3 ] && break
+        done <<< "$ranked"
+
+        local vtmp="${GBOX_TMP}/.gbx_vrf_$$"
+        rm -rf "$vtmp"; mkdir -p "$vtmp"
+        for m in "${cand[@]}"; do
+            (
+                if timeout 20 docker pull "${m}/library/hello-world:latest" >/dev/null 2>&1; then
+                    : > "${vtmp}/$(printf '%s' "$m" | tr '/.:' '___')"
+                fi
+            ) &
+            vpids+=($!)
+        done
+
+        local vstart=$SECONDS vi=0 vframes=('|' '/' '-' '\')
+        while :; do
+            local running=0
+            for p in "${vpids[@]}"; do
+                kill -0 "$p" 2>/dev/null && running=$((running + 1))
+            done
+            [ $running -eq 0 ] && break
+            _spin_line "${vframes[$((vi % 4))]}" "拉取验证中…… 剩余 ${running} 个（已用 $((SECONDS - vstart))s）"
+            vi=$((vi + 1))
+            sleep 0.2
+        done
+        wait 2>/dev/null
+        _clear_line
+
+        for m in "${cand[@]}"; do
+            if [ -f "${vtmp}/$(printf '%s' "$m" | tr '/.:' '___')" ]; then
                 picked+=("$m")
                 docker rmi "${m}/library/hello-world:latest" >/dev/null 2>&1
+                [ ${#picked[@]} -ge 2 ] && break
             fi
-        done <<< "$ranked"
-        _clear_line
+        done
+        rm -rf "$vtmp"
     else
         while IFS= read -r m; do
             [ -z "$m" ] && continue
@@ -414,16 +490,24 @@ _accel_cache_file() {
 # 测某源的下载吞吐（字节/秒）。prefix 为空 = 直连。
 # 只判断"通不通"是不够的：实测 GitHub 直连能通，但吞吐只有 30~240 KB/s，
 # 三个脚本共 300 KB 就要等十几秒甚至更久；加速站往往快一个数量级。
-_gh_probe_speed() {
-    local prefix="$1" url out code sp
-    if [ -z "$prefix" ]; then
-        url="${_raw_base}/xy_utils.sh"
-    else
-        url="${prefix}/${_raw_base}/xy_utils.sh"
-    fi
+_gh_probe_speed() {   # $1=源标识（D/P/加速站前缀）  $2=代理（可空）
+    local prefix="$1" px="$2" url out code sp
+    url="$(_src_url "$prefix")/xy_utils.sh"
     # 取前 64 KB 测吞吐，比拉完整文件快得多；不支持 Range 的站回 200 也能算
-    out=$(curl -sL -o /dev/null -r 0-65535 -w '%{http_code}|%{speed_download}' \
-        --connect-timeout 6 --max-time 15 "$url" 2>/dev/null)
+    # 8 秒拉 64KB = 至少 8KB/s，低于这个门槛的站本来就会被淘汰，
+    # 给到 15 秒只会让一个卡住的站把整轮并行拖满
+    if [ -n "$px" ]; then
+        # 走代理：必须把 no_proxy 清空。宿主 no_proxy 里只要有 127.0.0.1 或 192.168.*，
+        # curl 就直接跳过 -x 指定的代理去裸连，测出来的其实是直连速度
+        # （实测踩过：一个根本不存在的代理也被测出 157 KB/s）
+        out=$(no_proxy= NO_PROXY= curl -sL -o /dev/null -r 0-65535 \
+            -w '%{http_code}|%{speed_download}' \
+            --connect-timeout 5 --max-time 8 -x "$px" "$url" 2>/dev/null)
+    else
+        # 直连：同样显式 --noproxy '*'，不让宿主代理变量污染结论
+        out=$(curl -sL -o /dev/null -r 0-65535 -w '%{http_code}|%{speed_download}' \
+            --connect-timeout 5 --max-time 8 --noproxy '*' "$url" 2>/dev/null)
+    fi
     code="${out%%|*}"
     sp="${out##*|}"
     case "$code" in
@@ -443,9 +527,9 @@ setup_gh_base() {
         cached=$(head -n1 "$cfile" 2>/dev/null | tr -d '\r')
         if [ -n "$cached" ]; then
             local cs
-            cs=$(_gh_probe_speed "$cached")
+            cs=$(_gh_probe_speed "${cached}")
             if [ "${cs:-0}" -ge 100000 ]; then
-                GH_BASE="${cached}/${_raw_base}"
+                GH_BASE="${cached%/}"
                 GH_PROXY_VALUE="${cached}/"
                 echo -e "  ${Green}✔${Font} 复用上次记录的加速站：${cached}（$((cs / 1024)) KB/s）"
                 echo ""
@@ -463,11 +547,22 @@ setup_gh_base() {
 
     (
         local sp
-        sp=$(_gh_probe_speed "")
+        sp=$(_gh_probe_speed D)
         [ "${sp:-0}" -ge 20000 ] || exit 1
         printf '%s D\n' "$sp" > "${tmpd}/_direct_src"
     ) &
     local pids=($!)
+
+    # 有代理就多测一路。代理往往比任何公共加速站都快，测出来才敢用。
+    if [ -n "$LAN_PROXY" ]; then
+        (
+            local sp
+            sp=$(_gh_probe_speed P "$LAN_PROXY")
+            [ "${sp:-0}" -ge 20000 ] || exit 1
+            printf '%s P\n' "$sp" > "${tmpd}/_proxy_src"
+        ) &
+        pids+=($!)
+    fi
 
     local a
     for a in "${GH_ACCELS[@]}"; do
@@ -512,22 +607,37 @@ setup_gh_base() {
     [ -z "$best_speed" ] && best_speed=0
 
     # 其余可用源做成备选列表，下载失败时自动换
-    all_list=$(printf '%s\n' "$ranked" | tail -n +2 | awk '{print $2}' | tr '\n' ' ')
+    local alt_list=""
+    all_list=$(printf '%s\n' "$ranked" | tail -n +2 | awk '{print $2}')
+    while IFS= read -r _al; do
+        [ -z "$_al" ] && continue
+        alt_list="${alt_list}$(_src_label "$_al")  "
+    done <<< "$all_list"
 
     if [ "$best_src" = "D" ]; then
-        GH_BASE="$_raw_base"
+        GH_BASE="D"
         GH_PROXY_VALUE="https://"
         GITHUB_OK=1
         echo -e "  ${Green}✔${Font} 直连最快（$((best_speed / 1024)) KB/s），直接下载"
-        [ -n "$all_list" ] && echo -e "     备选加速站：${all_list% }"
+        [ -n "$alt_list" ] && echo -e "     备选：${alt_list} "
+        echo ""
+        return 0
+    fi
+
+    if [ "$best_src" = "P" ]; then
+        GH_BASE="P"
+        GH_PROXY_VALUE="https://"
+        GITHUB_OK=1
+        echo -e "  ${Green}✔${Font} 局域网代理最快（$((best_speed / 1024)) KB/s）：${LAN_PROXY}"
+        [ -n "$alt_list" ] && echo -e "     备选：${alt_list} "
         echo ""
         return 0
     fi
 
     echo -e "  ${Green}✔${Font} 采用加速站：${best_src}（$((best_speed / 1024)) KB/s）"
-    [ -n "$all_list" ] && echo -e "     备选：$([ -n "$all_list" ] && echo "$all_list" | sed 's/ D / 直连 /')"
-    GH_BASE="${best_src}/${_raw_base}"
-    GH_PROXY_VALUE="${best_src}/"
+    [ -n "$alt_list" ] && echo -e "     备选：${alt_list} "
+    GH_BASE="${best_src%/}"
+    GH_PROXY_VALUE="${best_src%/}/"
 
     if printf '%s\n' "$best_src" > "$cfile" 2>/dev/null; then
         echo -e "     已记录到 ${cfile}"
@@ -539,77 +649,94 @@ setup_gh_base() {
 # 带进度下载
 # ————————————————————————————————————————————————————————————————————————————
 # 取远端文件总大小：Content-Length 或 Content-Range 的 total，取所有响应里的最大值
-# 加速站在 chunked / 多段 302 情况下不给 Content-Length，再用 Range 探一次
-_fetch_total() {
-    local url="$1" h v try=1
-    while [ $try -le 2 ]; do
-        # 先走真实 GET 路径（Range 0-0），加速站对 HEAD 常额外限流，GET 命中率更高
-        h=$(curl -s -o /dev/null -D - --connect-timeout 8 --max-time 18 \
-            -H 'Range: bytes=0-0' "$url" 2>/dev/null | tr -d '\r')
-        v=$(printf '%s\n' "$h" | awk '
-            tolower($1)=="content-range:"{ n=split($0,b,"/"); if (b[n]+0 > m) m=b[n]+0 }
-            tolower($1)=="content-length:"{ if ($2+0 > m) m=$2+0 }
-            END{ if (m > 0) print m }')
-        if [ -n "$v" ]; then printf '%s' "$v"; return 0; fi
-        try=$((try + 1))
-    done
-    # 兜底：常规 HEAD（跟随跳转）
-    h=$(curl -sIL --connect-timeout 8 --max-time 15 "$url" 2>/dev/null | tr -d '\r')
-    v=$(printf '%s\n' "$h" | awk '
-        tolower($1)=="content-length:"{ if ($2+0 > m) m=$2+0 }
-        tolower($1)=="content-range:"{ n=split($0,b,"/"); if (b[n]+0 > m) m=b[n]+0 }
-        END{ if (m > 0) print m }')
-    printf '%s' "${v:-0}"
+# ————————————————————————————————————————————————————————————————————————————
+# 并行下载（v0.1.16）
+#
+# 原来 5 个文件串行，每个文件各自从头轮询 4 个源，最坏要等 5×(15s connect)。
+# 改成：一轮并行下完所有待下文件，失败的整体换下一个源再并行一轮。
+# 换源粒度从"每个文件"提升到"整轮"，轮数最多等于源个数。
+# 超时也不再一刀切 180s，按文件大小给预算。
+# ————————————————————————————————————————————————————————————————————————————
+
+# 单文件下载（并行用，不打进度）
+_dl_quiet() {   # $1=url $2=输出 $3=超时 $4=代理(可空)
+    local url="$1" out="$2" mt="$3" px="$4"
+    : > "$out" 2>/dev/null
+    if [ -n "$px" ]; then
+        # 同 _gh_probe_speed：清空 no_proxy，确保真的走代理
+        no_proxy= NO_PROXY= curl -sL --connect-timeout 10 --max-time "$mt" \
+            --retry 1 --retry-delay 1 --retry-connrefused \
+            --speed-time 20 --speed-limit 8192 -x "$px" \
+            -o "$out" "$url" 2>/dev/null
+    else
+        curl -sL --connect-timeout 10 --max-time "$mt" \
+            --retry 1 --retry-delay 1 --retry-connrefused \
+            --speed-time 20 --speed-limit 8192 --noproxy '*' \
+            -o "$out" "$url" 2>/dev/null
+    fi
 }
 
-download_with_progress() {
-    local url="$1" out="$2" label="$3"
-    local total=0
+# 按文件大小给下载超时预算
+_dl_maxtime() {
+    case "$1" in
+        xy_ailg.sh)  echo 150 ;;
+        xy_utils.sh) echo 120 ;;
+        xy_sync.sh)  echo 60 ;;
+        *)           echo 45 ;;
+    esac
+}
 
-    total=$(_fetch_total "$url")
+# 内容校验：光有大小不算，得下到真东西
+_dl_verify() {
+    local file="$1" f="$2"
+    [ -s "$f" ] || return 1
+    sed -i '1s/^\xEF\xBB\xBF//' "$f" 2>/dev/null
+    case "$file" in
+        "xy_ailg.sh")         grep -q "fuck_docker" "$f" ;;
+        "xy_utils.sh")        grep -q "setup_colors" "$f" ;;
+        "xy_sync.sh")         grep -q "xy_emby_sync" "$f" ;;
+        "share_resources.sh") grep -q "select_share_resources" "$f" ;;
+        "gbox_panel.py")      grep -q "X-ACCESS-TOKEN" "$f" ;;
+        *)                    return 0 ;;
+    esac
+}
 
-    : > "$out" 2>/dev/null
-    local errf="${GBOX_TMP}/.gbx_err_$$"
-    : > "$errf" 2>/dev/null
-    # --retry：加速站偶发断流，先让 curl 自己重试两次再放弃
-    # 低速限速阈值放宽到 2KB/s 持续 30s，避免中国移动网络起步阶段被误杀
-    curl -sL --connect-timeout 15 --max-time 180 \
-        --retry 2 --retry-delay 1 --retry-connrefused \
-        --speed-time 30 --speed-limit 2048 \
-        "$url" -o "$out" 2>"$errf" &
-    local pid=$!
+# 一轮并行下载：$1=源前缀，其余=待下文件
+_dl_round() {
+    local src="$1"; shift
+    local -a files=("$@")
+    [ ${#files[@]} -eq 0 ] && return 0
 
-    local cur
-    while kill -0 "$pid" 2>/dev/null; do
-        cur=$(stat -c%s "$out" 2>/dev/null || echo 0)
-        if [ "$total" -gt 0 ] 2>/dev/null; then
-            printf "\r\033[2K  %-13s [ %9s / %9s  %3d%% ]" \
-                "$label" "$(_fmt_size "$cur")" "$(_fmt_size "$total")" $((cur * 100 / total))
-        else
-            printf "\r\033[2K  %-13s [ %9s /   --   ]" "$label" "$(_fmt_size "$cur")"
-        fi
+    local base px
+    base=$(_src_url "$src")
+    px=$(_src_proxy "$src")
+
+    local -a pids=()
+    local f
+    for f in "${files[@]}"; do
+        ( _dl_quiet "${base}/${f}" "${GBOX_TMP}/${f}" "$(_dl_maxtime "$f")" "$px" ) &
+        pids+=($!)
+    done
+
+    local start=$SECONDS i=0 frames=('|' '/' '-' '\') total p running
+    while :; do
+        running=0
+        for p in "${pids[@]}"; do
+            kill -0 "$p" 2>/dev/null && running=$((running + 1))
+        done
+        [ $running -eq 0 ] && break
+        total=0
+        for f in "${files[@]}"; do
+            local sz
+            sz=$(stat -c%s "${GBOX_TMP}/${f}" 2>/dev/null)
+            total=$((total + ${sz:-0}))
+        done
+        _spin_line "${frames[$((i % 4))]}" "并行下载 ${#files[@]} 个文件…… 已收 $(_fmt_size "$total")（已用 $((SECONDS - start))s）"
+        i=$((i + 1))
         sleep 0.2
     done
-    wait "$pid"
-    local rc=$?
-    cur=$(stat -c%s "$out" 2>/dev/null || echo 0)
-
-    rm -f "$errf"
-    if [ "$rc" -eq 0 ] && [ "$cur" -gt 0 ]; then
-        if [ "$total" -gt 0 ] 2>/dev/null; then
-            printf "\r\033[2K  %-13s [ %9s / %9s  100%% ]\n" \
-                "$label" "$(_fmt_size "$cur")" "$(_fmt_size "$cur")"
-        else
-            printf "\r\033[2K  %-13s [ %9s ]\n" "$label" "$(_fmt_size "$cur")"
-        fi
-        return 0
-    fi
-    printf "\r\033[2K  %-13s [     下载失败     ]\n" "$label"
-    if [ -s "$errf" ]; then
-        echo -e "  ${Yellow}原因：$(tr '\n' ' ' < "$errf" | cut -c1-140)${Font}"
-    fi
-    rm -f "$errf"
-    return 1
+    wait 2>/dev/null
+    _clear_line
 }
 
 # ————————————————————————————————————————————————————————————————————————————
@@ -639,11 +766,12 @@ fi
 # 手动指定下载源时，跳过全部网络探测
 if [ -n "${XY_INSTALL_BASE:-}" ]; then
     INFO "使用指定的下载源：${XY_INSTALL_BASE}"
-    GH_BASE="${XY_INSTALL_BASE}"
+    GH_BASE="${XY_INSTALL_BASE%/}"
     GH_PROXY_VALUE="https://"
     DOCKER_HUB_OK=1
     GITHUB_OK=1
 else
+    _detect_lan_proxy && echo -e "  ${Font}检测到局域网代理：${LAN_PROXY}（参与测速）${Font}"
     net_check
     if [ "${GBOX_NO_ACCEL:-}" = "1" ]; then
         WARN "已设置 GBOX_NO_ACCEL=1，跳过全部加速配置，强制直连"
@@ -651,12 +779,8 @@ else
         GH_PROXY_VALUE="https://"
         echo ""
     else
-        if [ $DOCKER_HUB_OK -eq 0 ]; then
-            setup_docker_mirrors
-        else
-            echo -e "${INFO} Docker Hub 直连可用，跳过镜像加速配置"
-            echo ""
-        fi
+        # Docker 镜像源不在这里配：它只影响后面拉 Emby 镜像，跟下脚本无关，
+        # 原来排在下载之前，Docker Hub 不通时要白等两三分钟才看到菜单。
         setup_gh_base
     fi
 fi
@@ -665,60 +789,45 @@ fi
 BASE_URLS=()
 [ -n "$GH_BASE" ] && BASE_URLS+=("$GH_BASE")
 for a in "${GH_ACCELS[@]}"; do
-    [ "${a}/${_raw_base}" = "$GH_BASE" ] || BASE_URLS+=("${a}/${_raw_base}")
+    [ "${a%/}" = "${GH_BASE%/}" ] || BASE_URLS+=("$a")
 done
-[ "$_raw_base" = "$GH_BASE" ] || BASE_URLS+=("$_raw_base")
+[ "$GH_BASE" = "D" ] || [ "$GH_BASE" = "P" ] || BASE_URLS+=("D")
 
 echo -e "${INFO} 第四步：下载脚本"
 echo ""
 
-PREFERRED_BASE=""
-fetch_one() {
-    local file="$1" url base ok=1
-    local urls=()
-    [ -n "$PREFERRED_BASE" ] && urls+=("$PREFERRED_BASE")
-    for base in "${BASE_URLS[@]}"; do
-        [ "$base" = "$PREFERRED_BASE" ] || urls+=("$base")
-    done
+remaining=("${SCRIPT_FILES[@]}")
+dl_round=0
+for base in "${BASE_URLS[@]}"; do
+    [ ${#remaining[@]} -eq 0 ] && break
+    dl_round=$((dl_round + 1))
+    if [ $dl_round -gt 1 ]; then
+        echo -e "  ${Yellow}换源重试（第 ${dl_round} 轮）：$(_src_label "$base")${Font}"
+    fi
+    _dl_round "$base" "${remaining[@]}"
 
-    for base in "${urls[@]}"; do
-        url="${base}/${file}"
-        if download_with_progress "$url" "${GBOX_TMP}/${file}" "$file"; then
-            # 移除 UTF-8 BOM
-            sed -i '1s/^\xEF\xBB\xBF//' "${GBOX_TMP}/${file}" 2>/dev/null
-            case "$file" in
-                "xy_ailg.sh")  grep -q "fuck_docker"    "${GBOX_TMP}/${file}" && ok=0 ;;
-                "xy_utils.sh") grep -q "setup_colors"   "${GBOX_TMP}/${file}" && ok=0 ;;
-                "xy_sync.sh")  grep -q "xy_emby_sync"   "${GBOX_TMP}/${file}" && ok=0 ;;
-                "share_resources.sh") grep -q "select_share_resources" "${GBOX_TMP}/${file}" && ok=0 ;;
-                "gbox_panel.py") grep -q "X-ACCESS-TOKEN" "${GBOX_TMP}/${file}" && ok=0 ;;
-            esac
-            if [ $ok -eq 0 ]; then
-                PREFERRED_BASE="$base"
-                return 0
-            fi
-            WARN "${file} 内容校验未通过，换源重试"
-            rm -f "${GBOX_TMP}/${file}"
+    next=()
+    for f in "${remaining[@]}"; do
+        if _dl_verify "$f" "${GBOX_TMP}/${f}"; then
+            _dl_sz=$(stat -c%s "${GBOX_TMP}/${f}" 2>/dev/null)
+            echo -e "  ${Green}✔${Font} ${f}  $(_fmt_size "${_dl_sz:-0}")"
         else
-            WARN "${base} 拉取失败，换源重试"
+            rm -f "${GBOX_TMP}/${f}"
+            next+=("$f")
         fi
     done
-    return 1
-}
+    remaining=("${next[@]}")
+done
 
-download_success=0
-utils_success=0
-sync_success=0
-for file in "${SCRIPT_FILES[@]}"; do
-    if fetch_one "$file"; then
-        case "$file" in
-            "xy_ailg.sh")  download_success=1 ;;
-            "xy_utils.sh") utils_success=1 ;;
-            "xy_sync.sh")  sync_success=1 ;;
-        esac
-    fi
+for f in "${remaining[@]}"; do
+    echo -e "  ${Red}✘${Font} ${f}  所有源均失败"
 done
 echo ""
+
+download_success=0; utils_success=0; sync_success=0
+[ -s "${GBOX_TMP}/xy_ailg.sh" ] && download_success=1
+[ -s "${GBOX_TMP}/xy_utils.sh" ] && utils_success=1
+[ -s "${GBOX_TMP}/xy_sync.sh" ] && sync_success=1
 
 if [ $download_success -eq 1 ] && [ $utils_success -eq 1 ] && [ $sync_success -eq 1 ]; then
     chmod +x "${GBOX_TMP}"/xy_ailg.sh "${GBOX_TMP}"/xy_utils.sh "${GBOX_TMP}"/xy_sync.sh "${GBOX_TMP}"/gbox_panel.py 2>/dev/null
@@ -731,6 +840,16 @@ if [ $download_success -eq 1 ] && [ $utils_success -eq 1 ] && [ $sync_success -e
         WARN "下载到的主脚本为旧版（缺少网络检测短路），本次会再探测一遍网络"
     fi
 
+    # Docker 镜像源放到这里：脚本已经到手，这一步再慢也不影响使用
+    if [ "${GBOX_NO_ACCEL:-}" != "1" ]; then
+        if [ $DOCKER_HUB_OK -eq 0 ]; then
+            setup_docker_mirrors
+        else
+            echo -e "${INFO} Docker Hub 直连可用，跳过镜像加速配置"
+            echo ""
+        fi
+    fi
+
     # 把网络结论交给主脚本，避免它开机再探测一遍
     export GBOX_NET_READY=1
     export GBOX_GH_DIRECT=$GITHUB_OK
@@ -740,15 +859,22 @@ if [ $download_success -eq 1 ] && [ $utils_success -eq 1 ] && [ $sync_success -e
     echo -e "${INFO} 第五步：启动主程序"
     echo ""
     # 行内变量前缀再传一遍：即使上层 export 因 sudo/子 shell 丢失也能生效
-    _ghp_env=""
-    [ -n "$GH_PROXY_VALUE" ] && _ghp_env="gh_proxy=$GH_PROXY_VALUE"
-    GBOX_NET_READY=1 \
-    GBOX_GH_DIRECT=$GITHUB_OK \
-    skip_choose_mirror="Y" \
-    $_ghp_env \
-    bash "${GBOX_TMP}/xy_ailg.sh" "$@"
+    # 注意这里必须用数组展开：字符串展开成 "gh_proxy=..." 后不会重新解析成赋值，
+    # bash 会把它当成命令名去执行，报 "gh_proxy=https://: No such file or directory"
+    _ghp_env=()
+    [ -n "$GH_PROXY_VALUE" ] && _ghp_env=("gh_proxy=$GH_PROXY_VALUE")
+    env GBOX_NET_READY=1 \
+        GBOX_GH_DIRECT="$GITHUB_OK" \
+        skip_choose_mirror="Y" \
+        "${_ghp_env[@]}" \
+        bash "${GBOX_TMP}/xy_ailg.sh" "$@"
 else
-    ERROR "脚本下载失败，请检查网络连接后重试！"
+    ERROR "脚本下载失败，所有下载源均不可用"
+    echo ""
+    echo -e "${Yellow}可以手动指定一个能通的源重试，例如：${Font}"
+    echo "  XY_INSTALL_BASE=https://ghfast.top/https://raw.githubusercontent.com/${GH_OWNER}/${GH_REPO}/${GH_BRANCH}/scripts \\"
+    echo "    bash install.sh"
+    echo ""
     [ $download_success -eq 0 ] && ERROR "主脚本 xy_ailg.sh 下载失败"
     [ $utils_success -eq 0 ]    && ERROR "工具脚本 xy_utils.sh 下载失败"
     [ $sync_success -eq 0 ]     && ERROR "同步脚本 xy_sync.sh 下载失败"

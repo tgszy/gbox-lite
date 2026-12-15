@@ -2620,11 +2620,20 @@ function user_gbox() {
 # ── 小雅启动文件下载代理 ──────────────────────────────────────────────────────
 # proxy.txt（宿主 <配置目录>/proxy.txt ↔ 容器 /data/proxy.txt）有两个消费方：
 #
-# 1) /entrypoint.sh 读它并导出大写 HTTP_PROXY / HTTPS_PROXY。
-#    实测：容器内是 Alpine + BusyBox，busybox wget 只认小写 http_proxy，
-#    大写变量对它完全无效；就算给成小写，对 https 目标也会被代理回 503。
-#    也就是说这条链对"下载 4 个小雅文件"实际上不起作用——真正干活的是
-#    Java 面板，它直连 raw.githubusercontent.com 就能通。
+# 1) /entrypoint.sh 读它，export 大写 HTTP_PROXY / HTTPS_PROXY。
+#    容器里的 /update_data.sh 下载 index.zip / update.zip / tvbox.zip 用的是 curl，
+#    curl 认大写变量、对 https 走 CONNECT，所以这条路是有效的。
+#    实测（v0.1.17 复核，代理 192.168.0.111:20171）：
+#      走代理抓 raw.githubusercontent.com   200 / 0.595s
+#      同一条裸连                           200 / 8.58s
+#    4 个文件的时间戳与 proxy.txt 的写入时刻吻合，确实靠它下下来的。
+#    （旧注释写"busybox wget 只认小写、https 会被回 503"，那是把别处的 wget
+#      经验错套到这条链上——这里根本没有 wget。）
+#
+#    注意 entrypoint 里的 no_proxy="*.aliyundrive.com" 是整体覆盖，
+#    不含 127.0.0.1 / 192.168.*，容器内访问本机地址也会被丢给代理。
+#    当前 download_url.txt 指向的 127.0.0.1:81 没有监听，第一轮必然失败再回退：
+#    有代理时只多花不到 1 秒，没代理时这里就是一段白等。
 #
 # 2) 本脚本（v0.1.10 起）把同一地址翻译成 JVM 系统属性，
 #    以 JAVA_TOOL_OPTIONS 注入 g-box 容器，让 Java 侧的 GitHub 请求也走代理，
