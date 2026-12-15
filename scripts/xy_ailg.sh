@@ -1926,7 +1926,7 @@ user_selecto() {
         echo -e "\033[1;32m10、容器配置修改（修改挂载点/端口/环境变量）\033[0m"
         echo -e "\033[1;32m11、Emby实例健康巡检与一键修复（过期插件/数据库缓存/日志库）\033[0m"
         echo -e "\n"
-        echo -e "\033[1;32m12、Emby 建议优化（缓存/连接数/反代/监控延迟等 6 项，勾选执行）\033[0m"
+        echo -e "\033[1;32m12、Emby 建议优化（缓存/连接/反代/CoverArt 等 7 项，勾选执行）\033[0m"
         echo -e "——————————————————————————————————————————————————————————————————————————————————"
         read -erp "请输入您的选择（1-12，按b返回上级菜单或按q退出）：" fo_select
         case "$fo_select" in
@@ -3960,8 +3960,24 @@ _et_ok() {
             [ "$lv" = "true" ] ;;
         VacuumDatabaseOnShutdown)
             [ "$lv" = "false" ] ;;
+        CoverArt)
+            [ "$v" != "expired" ] ;;
         *)
             return 1 ;;
+    esac
+}
+
+# 布尔值转人话，给勾选界面显示用
+_et_disp() {
+    case "$1" in
+        true|True|TRUE)   echo "开" ;;
+        false|False|FALSE) echo "关" ;;
+        gone)             echo "移出" ;;
+        expired)          echo "过期" ;;
+        absent)           echo "未安装" ;;
+        ok)               echo "在用" ;;
+        "")               echo "未配置" ;;
+        *)                echo "$1" ;;
     esac
 }
 
@@ -3991,22 +4007,27 @@ emby_tune_49() {
     cores=$(nproc 2>/dev/null || echo "?")
 
     local -a keys=(DatabaseCacheSizeMB MaxLibraryDbConnections EnableSqLiteMmio IsBehindProxy LibraryMonitorDelaySeconds VacuumDatabaseOnShutdown)
-    local -a want=("$GBOX_EMBY_DB_CACHE" "$GBOX_EMBY_DB_CONN" true true 300 false)
+    local -a want=("$GBOX_EMBY_DB_CACHE" "$GBOX_EMBY_DB_CONN" true true 300 false gone)
     local -a label=(
-        "数据库缓存              "
-        "库数据库连接数          "
-        "SQLite 内存映射         "
-        "反向代理模式            "
-        "库监控延迟(秒)          "
-        "关机全量优化            "
+        "数据库缓存        "
+        "库连接数          "
+        "SQLite 内存映射   "
+        "反向代理模式      "
+        "库监控延迟        "
+        "关机全量优化      "
+        "CoverArt 过期插件 "
     )
-    local -a why=(
-        "DatabaseCacheSizeMB · 库有 3.8G，配 256M 缓存，列表反复读盘"
-        "MaxLibraryDbConnections · 85 个媒体库并行查询时会排队"
-        "EnableSqLiteMmio · NVMe 阵列上 mmap 比普通 read 快"
-        "IsBehindProxy · 走 Lucky 反代后不设会认错客户端 IP"
-        "LibraryMonitorDelaySeconds · 爬虫高频写盘时反复触发库刷新"
-        "VacuumDatabaseOnShutdown · 3.8G 库每次关机全量优化，拖慢关机"
+    # 单位，和 keys/want 一一对应
+    local -a unit=(" MB" " 条" "" "" " 秒" "" "")
+    # 每一项下方的一行说明，跟 label 一一对应
+    local -a desc=(
+        "库比缓存大得多时反复回盘，列表每滚一屏都要读一次盘"
+        "媒体库多、并发查询会排队，加连接就是加并发窗口"
+        "NVMe 阵列上 mmap 比普通 read 少一次拷贝，库大时收益明显"
+        "走 Lucky 反代后不设，Emby 会把所有客户端认成同一个 IP"
+        "爬虫正往同一个 img 写图，监控太灵敏会反复触发库刷新"
+        "库越大关机越久，全量整理能拖上几分钟"
+        "过期插件每个图片请求都报一次错，日志刷到上千条，出图自然慢"
     )
 
     local -a cur=()
@@ -4016,58 +4037,123 @@ emby_tune_49() {
         cur+=("$v")
     done
 
-    local -a sel=(0 0 0 0 0 0)
+    # 第 7 项 CoverArt 不是 system.xml 字段，单独探：dll 在不在、日志有没有过期报错
+    local ca_state ca_cnt
+    ca_cnt=$(docker exec "$emby_name" sh -c '
+        cfg="$1"
+        [ -f "$cfg/plugins/CoverArt.dll" ] || { echo "absent 0"; exit 0; }
+        n=0
+        [ -f "$cfg/logs/embyserver.txt" ] && n=$(grep -c "CoverArt is expired" "$cfg/logs/embyserver.txt" 2>/dev/null || true)
+        n=${n:-0}
+        if [ "$n" -gt 0 ]; then echo "expired $n"; else echo "ok 0"; fi
+    ' _ "$cfg_dir" 2>/dev/null)
+    ca_state="${ca_cnt%% *}"
+    ca_cnt="${ca_cnt##* }"
+    [ -z "$ca_state" ] && ca_state="absent"
+    cur+=("$ca_state")
+
+    _et_ok_i() {
+        if [ "$1" = "6" ]; then
+            _et_ok CoverArt "${cur[6]}"
+        else
+            _et_ok "${keys[$1]}" "${cur[$1]}"
+        fi
+    }
+    local -a sel=(0 0 0 0 0 0 0)
     local i
-    for i in 0 1 2 3 4 5; do
-        _et_ok "${keys[$i]}" "${cur[$i]}" || sel[$i]=1
+    for i in 0 1 2 3 4 5 6; do
+        _et_ok_i "$i" || sel[$i]=1
     done
 
-    local ans mark flag n
+    local ans n sc sc_def sc_all d def_on all_on bad choice
+    local -a CHOICES=()
+    # 界面照 share_resources.sh 勾选 pikpak/115/夸克 那套来：
+    # "N) [✓] 描述"、逗号分隔可一次切多个、0 确认
     while :; do
         clear
-        echo -e "———————————————————— \033[1;33mEmby 建 议 优 化\033[0m ————————————————————"
-        echo -e "容器：${emby_name}    镜像：${img_tag}"
-        echo -e "配置：${cfg_dir}/config/system.xml"
-        echo -e "\033[2m依据：内存 ${mem_mb}MB / ${cores} 核 → 缓存 ${GBOX_EMBY_DB_CACHE}MB、连接 ${GBOX_EMBY_DB_CONN}\033[0m"
-        echo -e ""
-        for i in 0 1 2 3 4 5; do
-            if _et_ok "${keys[$i]}" "${cur[$i]}"; then
-                flag="\033[1;32m[已优化]\033[0m"
-            else
-                flag="\033[1;31m[待优化]\033[0m"
-            fi
-            mark="\033[1;37m[ ]\033[0m"
-            [ "${sel[$i]}" = "1" ] && mark="\033[1;32m[√]\033[0m"
+        echo "请选择您要优化的 Emby 参数："
+        echo "-------------------------------"
+        for i in 0 1 2 3 4 5 6; do
+            sc=" "
+            [ "${sel[$i]}" = "1" ] && sc="✓"
             n=$((i + 1))
-            echo -e " ${mark} ${n}) ${label[$i]} \033[1;33m${cur[$i]:-未配置}\033[0m → \033[1;32m${want[$i]}\033[0m  ${flag}"
-            echo -e "          \033[2m${why[$i]}\033[0m"
+            if [ "$i" = "6" ] && [ "$ca_state" = "expired" ]; then
+                curdisp="过期 ${ca_cnt} 次"
+            else
+                curdisp="$(_et_disp "${cur[$i]}")${unit[$i]}"
+            fi
+            if _et_ok_i "$i"; then
+                printf "\033[90m%d) [%s] %s%s   (已达标)\033[0m\n" \
+                    "$n" "$sc" "${label[$i]}" "$curdisp"
+            else
+                printf "\033[32m%d) [%s] %s%s -> %s%s\033[0m\n" \
+                    "$n" "$sc" "${label[$i]}" "$curdisp" "$(_et_disp "${want[$i]}")${unit[$i]}"
+            fi
+            printf "\033[2m      %s\033[0m\n" "${desc[$i]}"
         done
-        echo -e "——————————————————————————————————————————————————————————————————————"
-        echo -e "序号=切换勾选    0=执行已选    a=全选    n=清空    q=返回"
-        read -erp "请选择：" ans
+        def_on=1
+        for i in 0 1 2 3 4 5 6; do
+            d=0
+            _et_ok_i "$i" || d=1
+            [ "${sel[$i]}" = "$d" ] || def_on=0
+        done
+        all_on=1
+        for i in 0 1 2 3 4 5 6; do [ "${sel[$i]}" = "1" ] || all_on=0; done
+        sc_def=" "; sc_all=" "
+        [ "$def_on" = "1" ] && sc_def="✓"
+        [ "$all_on" = "1" ] && sc_all="✓"
+        printf "\033[32m8) [%s] 默认（只勾未达标的项）\033[0m\n" "$sc_def"
+        printf "\033[32m9) [%s] 全选\033[0m\n" "$sc_all"
+        echo -e "\033[32m0) 确认并重启 Emby\033[0m"
+        echo "-------------------------------"
+        echo -e "\033[33m提示: 输入数字(如1,2,3)切换选中状态，输入0确认并继续，q 取消\033[0m"
+        echo -e "\033[2m(容器 ${emby_name} · ${mem_mb}MB / ${cores} 核 · 建议缓存 ${GBOX_EMBY_DB_CACHE}MB、连接 ${GBOX_EMBY_DB_CONN} 条)\033[0m"
+        read -rp "请输入: " ans || { clear; return 0; }
+
         case "$ans" in
-            0) break ;;
-            [Aa]) sel=(1 1 1 1 1 1) ;;
-            [Nn]) sel=(0 0 0 0 0 0) ;;
             [Qq]) clear; return 0 ;;
-            [1-6])
-                i=$((ans - 1))
-                if _et_ok "${keys[$i]}" "${cur[$i]}"; then
-                    WARN "已达标（当前 ${cur[$i]}），无需再改。"
-                    sleep 2
-                else
-                    [ "${sel[$i]}" = "1" ] && sel[$i]=0 || sel[$i]=1
-                fi
-                ;;
-            *)
-                ERROR "输入错误，请输入 1-6、0、a、n 或 q。"
-                sleep 1
-                ;;
+            0) break ;;
         esac
+
+        IFS=',' read -ra CHOICES <<< "$ans"
+        bad=0
+        for choice in "${CHOICES[@]}"; do
+            choice=$(printf '%s' "$choice" | tr -d ' ')
+            [ -z "$choice" ] && continue
+            if [[ ! "$choice" =~ ^[0-9]+$ ]]; then
+                ERROR "无效输入: '$choice'，请输入数字。"
+                bad=1
+                continue
+            fi
+            case "$choice" in
+                1|2|3|4|5|6|7)
+                    i=$((choice - 1))
+                    if _et_ok_i "$i"; then
+                        WARN "第 ${choice} 项已达标（当前 $(_et_disp "${cur[$i]}")），无需再改。"
+                        bad=1
+                    else
+                        [ "${sel[$i]}" = "1" ] && sel[$i]=0 || sel[$i]=1
+                    fi
+                    ;;
+                8)
+                    for i in 0 1 2 3 4 5 6; do
+                        if _et_ok_i "$i"; then sel[$i]=0; else sel[$i]=1; fi
+                    done
+                    ;;
+                9)
+                    sel=(1 1 1 1 1 1 1)
+                    ;;
+                *)
+                    ERROR "序号 ${choice} 不存在，请输入 1-9。"
+                    bad=1
+                    ;;
+            esac
+        done
+        if [ "$bad" = "1" ]; then sleep 1.2; fi
     done
 
     local n_sel=0
-    for i in 0 1 2 3 4 5; do
+    for i in 0 1 2 3 4 5 6; do
         [ "${sel[$i]}" = "1" ] && n_sel=$((n_sel + 1))
     done
     if [ "$n_sel" -eq 0 ]; then
@@ -4076,31 +4162,37 @@ emby_tune_49() {
     fi
 
     local -a args=()
-    for i in 0 1 2 3 4 5; do
+    local do_coverart=0
+    for i in 0 1 2 3 4 5 6; do
         [ "${sel[$i]}" = "1" ] || continue
+        if [ "$i" = "6" ]; then
+            do_coverart=1
+            continue
+        fi
         if [ -z "${cur[$i]}" ]; then
             WARN "${keys[$i]} 在当前 system.xml 里未找到，已跳过。"
             continue
         fi
         args+=("${keys[$i]}" "${want[$i]}")
     done
-    if [ "${#args[@]}" -eq 0 ]; then
+    if [ "${#args[@]}" -eq 0 ] && [ "$do_coverart" = "0" ]; then
         ERROR "勾选项都没有对应字段，未做修改。"
         return 1
     fi
-    n_sel=$((${#args[@]} / 2))
+    n_sel=$((${#args[@]} / 2 + do_coverart))
 
     local ts
     ts=$(date +%Y%m%d_%H%M%S)
 
     [ -z "${config_dir}" ] && get_config_path >/dev/null 2>&1
-    if [ -n "${config_dir}" ] && [ -d "${config_dir}" ]; then
+    if [ "${#args[@]}" -gt 0 ] && [ -n "${config_dir}" ] && [ -d "${config_dir}" ]; then
         if docker cp "${emby_name}:${cfg_dir}/config/system.xml" "${config_dir}/system.xml.bak_${ts}" >/dev/null 2>&1; then
             INFO "已在宿主留档：${config_dir}/system.xml.bak_${ts}"
         fi
     fi
 
-    INFO "正在写入 ${n_sel} 项配置..."
+    if [ "${#args[@]}" -gt 0 ]; then
+    INFO "正在写入 $((${#args[@]} / 2)) 项配置..."
     if ! docker exec "$emby_name" sh -c '
         cfg="$1"; ts="$2"; shift 2
         sys="$cfg/config/system.xml"
@@ -4115,9 +4207,24 @@ emby_tune_49() {
         cat "$tmp" > "$sys" || exit 1
         rm -f "$tmp" "${tmp}.n"
         echo WRITE_OK
-    ' _ "$cfg_dir" "$ts" "${args[@]}"; then
+    ' _ "$cfg_dir" "$ts" "${args[@]}" >/dev/null 2>&1; then
         ERROR "写入 system.xml 失败，容器内已保留备份 ${cfg_dir}/config/system.xml.bak_${ts}。"
         return 1
+    fi
+    fi
+
+    if [ "$do_coverart" = "1" ]; then
+        INFO "正在移出失效的 CoverArt 插件..."
+        if docker exec "$emby_name" sh -c '
+            cfg="$1"; ts="$2"
+            mkdir -p "$cfg/plugins_disabled" || exit 1
+            mv "$cfg/plugins/CoverArt.dll" "$cfg/plugins_disabled/CoverArt.dll.bak_${ts}" || exit 1
+            echo MOVED
+        ' _ "$cfg_dir" "$ts" >/dev/null 2>&1; then
+            INFO "CoverArt.dll 已移至 ${cfg_dir}/plugins_disabled/CoverArt.dll.bak_${ts}"
+        else
+            WARN "CoverArt.dll 移出失败，可能已被移走，已跳过。"
+        fi
     fi
 
     INFO "正在重启 ${emby_name} 使配置生效..."
@@ -4135,8 +4242,17 @@ emby_tune_49() {
 
     echo -e ""
     echo -e "———————————————————— \033[1;33m执 行 结 果\033[0m ————————————————————"
-    for i in 0 1 2 3 4 5; do
+    for i in 0 1 2 3 4 5 6; do
         [ "${sel[$i]}" = "1" ] || continue
+        if [ "$i" = "6" ]; then
+            v=$(docker exec "$emby_name" sh -c '[ -f "$1/plugins/CoverArt.dll" ] && echo yes || echo no' _ "$cfg_dir" 2>/dev/null)
+            if [ "$v" = "no" ]; then
+                echo -e " \033[1;32m√\033[0m CoverArt.dll 已移出 plugins_disabled"
+            else
+                echo -e " \033[1;31mx\033[0m CoverArt.dll 仍存在 plugins/"
+            fi
+            continue
+        fi
         v=$(docker exec "$emby_name" sh -c 'sed -n "s|.*<$1>\(.*\)</$1>.*|\1|p" "$2/config/system.xml" | head -n 1' _ "${keys[$i]}" "$cfg_dir" 2>/dev/null)
         if [ "$v" = "${want[$i]}" ]; then
             echo -e " \033[1;32m√\033[0m ${label[$i]} \033[1;32m${v}\033[0m"
