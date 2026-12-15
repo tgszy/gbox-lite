@@ -2257,7 +2257,6 @@ modify_container_interactive() {
     
     if [ ${#containers[@]} -eq 0 ]; then
         ERROR "没有找到任何容器！"
-        read -n 1 -rp "按任意键返回"
         return 1
     fi
     
@@ -2277,7 +2276,6 @@ modify_container_interactive() {
     
     if [ "$container_select" -lt 1 ] || [ "$container_select" -gt ${#containers[@]} ]; then
         ERROR "无效的序号！"
-        read -n 1 -rp "按任意键返回"
         return 1
     fi
     
@@ -2291,14 +2289,12 @@ modify_container_interactive() {
     # runlike 工具就绪（缓存复用）
     if ! ensure_runlike; then
         rm -f "${runlike_file}"
-        read -n 1 -rp "按任意键返回"
         return 1
     fi
 
     if ! "${RUNLIKE_BIN}" -p --vid "${selected_container}" > "${runlike_file}"; then
         ERROR "提取容器配置失败！"
         rm -f "${runlike_file}"
-        read -n 1 -rp "按任意键返回"
         return 1
     fi
     
@@ -2355,7 +2351,6 @@ modify_config_menu() {
                 ;;
             [Bb])
                 INFO "已取消修改"
-                read -n 1 -rp "按任意键返回"
                 return 0
                 ;;
             *)
@@ -2566,7 +2561,6 @@ modify_network() {
             sed -i 's/  */ /g' "$config_file"
             sed -i "s|--name=${container_name} |--name=${container_name} --network=host |" "$config_file"
             INFO "已设置为 host 网络模式"
-            read -n 1 -rp "按任意键返回"
             ;;
         2)     
             echo -e "\n"
@@ -2654,7 +2648,6 @@ modify_network() {
             fi
 
             INFO "已设置为 bridge 网络模式"
-            read -n 1 -rp "按任意键返回"
             ;;
         3)
             echo -e "\n"
@@ -2669,7 +2662,6 @@ modify_network() {
             
             if [ -z "$custom_network" ]; then
                 ERROR "网络名称不能为空！"
-                read -n 1 -rp "按任意键返回"
                 return 0
             fi
 
@@ -2725,7 +2717,6 @@ EOF
             if [ -n "$custom_ip" ]; then
                 if ! validate_private_ip "$custom_ip"; then
                     ERROR "输入的 IP 不合法或不属于局域网私有网段，请输入 10.x.x.x、172.16.x.x-172.31.x.x 或 192.168.x.x 的地址，或留空自动分配。"
-                    read -n 1 -rp "按任意键返回"
                     return 0
                 fi
             fi
@@ -2815,14 +2806,12 @@ EOF
                 fi
             done
             
-            read -n 1 -rp "按任意键返回"
             ;;
         0)
             return 0
             ;;
         *)
             ERROR "无效的选择！"
-            read -n 1 -rp "按任意键返回"
             ;;
     esac
 }
@@ -2951,7 +2940,6 @@ rebuild_container() {
     
     if [[ ! $final_confirm == "yes" ]]; then
         INFO "已取消重建"
-        read -n 1 -rp "按任意键返回"
         return 1
     fi
     
@@ -3028,7 +3016,6 @@ rebuild_container() {
         ERROR "容器重构失败，已直接删除，请结合日志排查解决！"
     fi
     
-    read -n 1 -rp "按任意键返回主菜单"
 }
 
 export -f INFO ERROR WARN \

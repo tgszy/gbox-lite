@@ -487,7 +487,6 @@ function user_emby_fast() {
 
     if [[ $st_gbox =~ "未安装" ]]; then
         ERROR "请先安装G-Box，再执行本安装！"
-        read -erp -n 1 '按任意键返回主菜单'
         return 0
     fi
     umask 000
@@ -862,7 +861,6 @@ ailg_uninstall() {
             ;;
         esac
     done
-    read -n 1 -rp "按任意键返回主菜单"
     return 0
 }
 
@@ -972,24 +970,10 @@ img_uninstall() {
                         fi
                         
                         INFO "已卸载${Yellow}${emby_name}${NC}容器，并删除所有相关镜像文件！"
-                        INFO "按任意键返回主菜单，或按q退出！"
-                        read -erp -n 1 end_select
-                        if [[ "${end_select}" =~ ^[Qq]$ ]]; then
-                            exit ${GBOX_EXIT_SIGNAL}
-                        else
-                            return 0
-                        fi  
                     else
                         INFO "已卸载${Yellow}${emby_name}${NC}容器，未删除镜像文件！"
                         INFO "Media镜像保留在：${Yellow}${media_path}${NC}"
                         INFO "Config镜像保留在：${Yellow}${config_img_path}${NC}"
-                        INFO "按任意键返回主菜单，或按q退出！"
-                        read -erp -n 1 end_select
-                        if [[ "${end_select}" =~ ^[Qq]$ ]]; then
-                            exit ${GBOX_EXIT_SIGNAL}
-                        else
-                            return 0
-                        fi
                     fi
                     break
                 else
@@ -997,22 +981,12 @@ img_uninstall() {
                 fi
             done
         else
-            INFO "您未安装任何老G速装版emby，按任意键返回主菜单，或按q退出！"
-            read -erp -n 1 end_select
-            if [[ "${end_select}" =~ ^[Qq]$ ]]; then
-                exit ${GBOX_EXIT_SIGNAL}
-            else
-                return 0
-            fi
-        fi
-    else
-        INFO "您未安装任何老G速装版emby，按任意键返回主菜单，或按q退出！"
-        read -erp -n 1 end_select
-        if [[ "${end_select}" =~ ^[Qq]$ ]]; then
-            exit ${GBOX_EXIT_SIGNAL}
-        else
+            INFO "未检测到老G速装版 Emby，返回主菜单"
             return 0
         fi
+    else
+        INFO "未检测到老G速装版 Emby，返回主菜单"
+        return 0
     fi
 }
 
@@ -1690,7 +1664,6 @@ manage_auto_mount() {
 
             if [ ${#auto_images[@]} -eq 0 ]; then
                 WARN "未找到任何开机自动挂载配置"
-                read -n 1 -rp "按任意键返回"
                 break
             fi
 
@@ -1955,17 +1928,17 @@ user_selecto() {
         echo -e "——————————————————————————————————————————————————————————————————————————————————"
         read -erp "请输入您的选择（1-11，按b返回上级菜单或按q退出）：" fo_select
         case "$fo_select" in
-        1) ailg_uninstall; break ;;
-        2) manage_auto_mount; break ;;
+        1) gbx_sub ailg_uninstall ;;
+        2) gbx_sub manage_auto_mount ;;
         3) expand_img; break ;;
         4) fix_docker; break ;;
-        5) add_player; break ;;
-        6) xy_emby_sync; break ;;
-        7) xy_emby_music; break ;;
-        8) xy_media_reunzip; break ;;
+        5) gbx_sub add_player ;;
+        6) gbx_sub xy_emby_sync ;;
+        7) gbx_sub xy_emby_music ;;
+        8) gbx_sub xy_media_reunzip ;;
         9) emby_close_6908_port; break ;;
-        10) modify_container_interactive; break ;;
-        11) emby_health_check_and_fix; break ;;
+        10) gbx_sub modify_container_interactive ;;
+        11) gbx_sub emby_health_check_and_fix ;;
         [Bb]) clear; break ;;
         [Qq]) exit ${GBOX_EXIT_SIGNAL} ;;
         *)
@@ -1975,7 +1948,6 @@ user_selecto() {
             ;;
         esac
     done
-    read -n 1 -rp "按任意键返回主菜单"
     return 0
 }
 
@@ -2086,7 +2058,7 @@ function add_player() {
         fi
     done
         
-    WARN "如果您的Emby容器已安装第三方播放器，请勿重复安装，继续请按y，按任意键返回主菜单！"
+    WARN "如果您的Emby容器已安装第三方播放器，请勿重复安装；继续请按 y，恢复原样按 r，其他键返回主菜单"
     WARN "如果您用此脚本安装过需要恢复原样，请按 r或R"
     read -erp "请输入：" add_player_choice
     if [[ "$add_player_choice" == [Rr] ]]; then
@@ -2134,7 +2106,6 @@ function add_player() {
         fi
     fi
     
-    read -n 1 -rp "按任意键返回主菜单"
     return 0
 }
 
@@ -3957,34 +3928,63 @@ LOGO
 GBOX_EXIT_SIGNAL=99
 
 gbx_end_prompt() {
+    local _where="${1:-主菜单}"
+    local _t="${2-5}"
     local _a=""
     echo ""
-    echo -e "${Green}──────────────────────────────────────────────${NC}"
-    echo -e "   ${Yellow}b${NC} ＝ 返回主菜单        ${Yellow}q${NC} ＝ 退出脚本"
-    echo -e "${Green}──────────────────────────────────────────────${NC}"
-    while true; do
-        if ! read -erp "$(echo -e "${Green}请选择（直接回车＝返回主菜单）：${NC}")" _a; then
-            # stdin 已断开（SSH 掉线等），别死循环
+    if [ "${_t}" -gt 0 ] 2>/dev/null; then
+        # 成功路径：倒计时自动走，手快可以按一下提前
+        if read -t "${_t}" -n 1 -rp "按任意键返回${_where}（${_t} 秒后自动返回）" _a; then
+            echo ""
+        else
+            echo ""
+            return 0
+        fi
+    else
+        # 失败/需人确认：停住等人按键
+        if ! read -n 1 -rp "按任意键返回${_where}" _a; then
             echo ""
             exit 0
         fi
-        case "${_a:-b}" in
-            [Bb]) return 0 ;;
-            [Qq]) echo -e "${Blue}已退出脚本，再见。${NC}"; exit 0 ;;
-            *)    echo -e "${Yellow}请输入 b 或 q${NC}" ;;
-        esac
-    done
+        echo ""
+    fi
+    # 保留 q 作为快捷退出，但不写在提示里
+    case "${_a}" in
+        [Qq]) echo -e "${Blue}已退出脚本，再见。${NC}"; exit 0 ;;
+    esac
+    return 0
 }
 
 # 跑一个功能模块：子 shell 隔离，模块内的 exit 不会带走主流程
 gbx_run_module() {
+    local _fn="$1"
+    local _t="${2-5}"
     local _rc=0
-    ( "$@" ) || _rc=$?
+    ( "$_fn" ) || _rc=$?
     if [ "$_rc" -eq "$GBOX_EXIT_SIGNAL" ]; then
         echo -e "${Blue}已退出脚本，再见。${NC}"
         exit 0
     fi
-    gbx_end_prompt
+    # 成功按设定秒数自动回，失败一律停住等人看
+    [ "$_rc" -eq 0 ] || _t=0
+    gbx_end_prompt "主菜单" "$_t"
+}
+
+# 子菜单里跑一个功能：成功 5 秒自动回本级菜单，失败停下来等人看
+# 这样周边功能的 8 项都是"用完还在原地"，不用回主菜单绕一圈
+gbx_sub() {
+    local _fn="$1"
+    shift
+    local _rc=0
+    "$_fn" "$@" || _rc=$?
+    if [ "$_rc" -eq "$GBOX_EXIT_SIGNAL" ]; then
+        exit "$GBOX_EXIT_SIGNAL"
+    fi
+    if [ "$_rc" -eq 0 ]; then
+        gbx_end_prompt "周边功能菜单" 5
+    else
+        gbx_end_prompt "周边功能菜单" 0
+    fi
 }
 
 # ===== fork patch 005（v0.1.14）：4567 面板一键配置 =====
@@ -4069,7 +4069,7 @@ G-Box：${st_gbox}      \e[33m小雅Emby：${st_emby}\n\
         read -erp "请输入您的选择（1-3、X或q退出）：" user_select
         case $user_select in
             1)     clear; gbx_run_module user_gbox ;;
-            2)     clear; gbx_run_module user_emby_fast ;;
+            2)     clear; gbx_run_module user_emby_fast 5 ;;
             3)     clear; gbx_run_module gbox_panel_config ;;
             [Xx])  clear; gbx_run_module user_selecto ;;
             [Qq])  exit 0 ;;
