@@ -103,6 +103,25 @@ xy_sync.sh     37 KB/s
 └──────────────────────────────────────────────┘
 ```
 
+### 5 · 顺手统一：镜像源从三份漂移列表收成一个来源
+
+改的过程中发现同一份 Docker 镜像源在代码里存在**三份**互不一致的清单：
+
+| 位置 | 数量 | 内容 |
+|---|---|---|
+| `install.sh` `DOCKER_MIRRORS` | 10 个 | 含 `docker.gbox.us.kg`、`freeno.xyz` 等死源 |
+| `xy_ailg.sh` `choose_mirrors` | 11 个（另加 `docker.io`） | 又是另一套 |
+| `xy_ailg.sh` `REGISTRY_URLS` | 7 个 | 写进 `daemon.json` 的那份，还混着 `docker.fxxk.dedyn.io` |
+
+最危险的是第三份：它是给"修复 Docker 镜像加速"用的，会把列表写进 `/etc/docker/daemon.json`。里面几个源早就死了，一旦写入，之后**所有 `docker pull` 都会超时**——而且这个配置是持久的，脚本重跑也救不回来。
+
+现在收敛成两处（`install.sh` 不能 source 主脚本，只能各留一份）：
+
+- `xy_ailg.sh` 顶部 `GBOX_DOCKER_MIRRORS` 为唯一来源，`choose_mirrors` 和 `REGISTRY_URLS` 都从它派生
+- `install.sh` 的 `DOCKER_MIRRORS` 保持同内容，两边都加了「改这里记得同步那边」的注释
+
+旧源已全部清除，`grep` 确认无残留。
+
 ### 验证
 
 - 五个脚本 `bash -n` 全过

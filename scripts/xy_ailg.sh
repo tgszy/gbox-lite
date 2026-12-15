@@ -19,6 +19,20 @@
 
 # ===== fork patch 001: 可配置基址（改自建源只需改这一行/或设同名环境变量）=====
 AILG_BASE="${AILG_BASE:-https://ailg.ggbond.org}"
+
+# ===== fork patch 004: Docker 镜像源单一来源 =====
+# v0.1.12 起全脚本只认这一份清单。历史上这里有三份各自漂移的列表：
+#   choose_mirrors 里 11 个、REGISTRY_URLS 里 7 个、install.sh 里 10 个，
+# 其中一半已经失效，测速白等、写进 daemon.json 还会把 docker pull 全拖死。
+# 改这里时记得同步 install.sh 的 DOCKER_MIRRORS。
+GBOX_DOCKER_MIRRORS=(
+    "docker.1ms.run"
+    "hub.rat.dev"
+    "fresno.xyz"
+    "docker.adysec.com"
+    "dockerhub.anzu.vip"
+)
+# =================================================
 # =====================================================================
 # ===== fork patch 002: 本机/局域网地址一律绕过代理 =====
 # 用户常在 SSH 里 export http_proxy/https_proxy 去拉 GitHub，脚本里的 curl 会继承，
@@ -2172,7 +2186,12 @@ fix_docker() {
         exit 1
     fi
 
-    REGISTRY_URLS=('https://docker.gbox.us.kg' 'https://hub.rat.dev' 'https://docker.1ms.run' 'https://dockerhub.anzu.vip' 'https://freeno.xyz' 'https://dk.nastool.de' 'https://docker.fxxk.dedyn.io')
+    # 与 choose_mirrors 同源，避免"这里写一套、那里写一套"各自漂移
+    REGISTRY_URLS=()
+    local _rm
+    for _rm in "${GBOX_DOCKER_MIRRORS[@]}"; do
+        REGISTRY_URLS+=("https://${_rm}")
+    done
 
     DOCKER_CONFIG_FILE=''
     BACKUP_FILE=''
@@ -2904,13 +2923,7 @@ choose_mirrors() {
 
     # v0.1.12：精简为 5 个实测可用源；并行测速；凑够 2 个通过验证立刻停。
     # 原实现是 11 个源串行、每个测 3 次 curl 再加一次 docker pull，最坏要 3 分钟以上。
-    local mirrors=(
-        "docker.1ms.run"
-        "hub.rat.dev"
-        "fresno.xyz"
-        "docker.adysec.com"
-        "dockerhub.anzu.vip"
-    )
+    local mirrors=("${GBOX_DOCKER_MIRRORS[@]}")
 
     if [ -s "${config_dir}/docker_mirrors.txt" ]; then
         INFO "已有镜像源配置，跳过测速：${config_dir}/docker_mirrors.txt"
