@@ -136,6 +136,7 @@ SCRIPT_FILES=(
     "xy_ailg.sh"
     "xy_utils.sh"
     "xy_sync.sh"
+    "share_resources.sh"
 )
 
 # 网络检测结论
@@ -258,17 +259,13 @@ net_check() {
 # ————————————————————————————————————————————————————————————————————————————
 # Docker 镜像加速源
 # ————————————————————————————————————————————————————————————————————————————
+# v0.1.12：精简为用户实测可用的 5 个（原来 10 个里一半已失效，白等测速）
 DOCKER_MIRRORS=(
-    "docker.gbox.us.kg"
-    "hub.rat.dev"
     "docker.1ms.run"
-    "dk.nastool.de"
-    "docker.aidenxin.xyz"
-    "dockerhub.anzu.vip"
-    "proxy.1panel.live"
-    "freeno.xyz"
+    "hub.rat.dev"
+    "fresno.xyz"
     "docker.adysec.com"
-    "dockerhub.icu"
+    "dockerhub.anzu.vip"
 )
 
 # 找现有的 G-Box / alist 配置目录（与原版 get_config_path 的默认值保持一致）
@@ -310,11 +307,18 @@ setup_docker_mirrors() {
     local pids=() m
     for m in "${DOCKER_MIRRORS[@]}"; do
         (
-            local t
-            t=$(curl -s -o /dev/null -w '%{time_total}' \
+            local out code t
+            out=$(curl -s -o /dev/null -w '%{http_code}|%{time_total}' \
                 --head --connect-timeout 4 --max-time 8 \
                 "https://${m}/v2/" 2>/dev/null) || exit 1
+            code="${out%%|*}"
+            t="${out##*|}"
             [ -z "$t" ] && exit 1
+            # Docker Registry 活着就会回 200/401/302/403；5xx 和 404 说明这站是坏的
+            case "$code" in
+                200|401|302|403) ;;
+                *) exit 1 ;;
+            esac
             awk -v t="$t" 'BEGIN{ if (t+0 <= 0) exit 1 }' || exit 1
             printf '%s %s\n' "$t" "$m" > "${tmpd}/$(printf '%s' "$m" | tr '/.:' '___')"
         ) &
@@ -400,75 +404,76 @@ setup_docker_mirrors() {
 # ————————————————————————————————————————————————————————————————————————————
 # GitHub 加速站
 # ————————————————————————————————————————————————————————————————————————————
-# 单站探测：下载一次 xy_ailg.sh，HTTP 200 且大于 50KB 才算通过
-# 超时给到 20s——加速站首次回源要现拉 GitHub，15s 内经常拉不完，会被误判成不可用
-probe_accel() {
-    local prefix="$1" out code size try=1
-    while [ $try -le 2 ]; do
-        out=$(curl -s -o /dev/null -w '%{http_code}|%{size_download}' \
-            --connect-timeout 8 --max-time 20 \
-            "${prefix}/${_raw_base}/xy_ailg.sh" 2>/dev/null)
-        code="${out%%|*}"
-        size="${out##*|}"
-        if [ "$code" = "200" ] && [ -n "$size" ] && [ "$size" -gt 50000 ] 2>/dev/null; then
-            return 0
-        fi
-        try=$((try + 1))
-    done
-    return 1
-}
-
 # 加速站缓存：上次探测可用的站记下来，下次优先直接试它，省掉 30-40 秒全量探测
 _accel_cache_file() {
     printf '%s/gh_accel.txt' "$(detect_config_dir)"
 }
 
+# 测某源的下载吞吐（字节/秒）。prefix 为空 = 直连。
+# 只判断"通不通"是不够的：实测 GitHub 直连能通，但吞吐只有 30~240 KB/s，
+# 三个脚本共 300 KB 就要等十几秒甚至更久；加速站往往快一个数量级。
+_gh_probe_speed() {
+    local prefix="$1" url out code sp
+    if [ -z "$prefix" ]; then
+        url="${_raw_base}/xy_utils.sh"
+    else
+        url="${prefix}/${_raw_base}/xy_utils.sh"
+    fi
+    # 取前 64 KB 测吞吐，比拉完整文件快得多；不支持 Range 的站回 200 也能算
+    out=$(curl -sL -o /dev/null -r 0-65535 -w '%{http_code}|%{speed_download}' \
+        --connect-timeout 6 --max-time 15 "$url" 2>/dev/null)
+    code="${out%%|*}"
+    sp="${out##*|}"
+    case "$code" in
+        200|206) ;;
+        *) echo 0; return 0 ;;
+    esac
+    awk -v v="$sp" 'BEGIN{ printf "%d", (v+0) }'
+}
+
 setup_gh_base() {
     echo -e "  ${Font}第三步：确定脚本下载源${Font}"
-    if [ $GITHUB_OK -eq 1 ]; then
-        GH_BASE="$_raw_base"
-        GH_PROXY_VALUE="https://"
-        echo -e "  ${Green}✔${Font} GitHub 直连可用，直接下载"
-        echo ""
-        return 0
-    fi
 
+    # ── 加速站缓存：只作快速通道，仍要过吞吐门槛 ───────────────────
     local cfile cached
     cfile=$(_accel_cache_file)
     if [ -s "$cfile" ]; then
         cached=$(head -n1 "$cfile" 2>/dev/null | tr -d '\r')
         if [ -n "$cached" ]; then
-            _spin_line '|' "复用上次记录的加速站：${cached}"
-            if probe_accel "$cached"; then
-                _clear_line
-                echo -e "  ${Green}✔${Font} 加速站可用：${cached}（上次记录的）"
+            local cs
+            cs=$(_gh_probe_speed "$cached")
+            if [ "${cs:-0}" -ge 100000 ]; then
                 GH_BASE="${cached}/${_raw_base}"
                 GH_PROXY_VALUE="${cached}/"
+                echo -e "  ${Green}✔${Font} 复用上次记录的加速站：${cached}（$((cs / 1024)) KB/s）"
                 echo ""
                 return 0
             fi
-            _clear_line
-            WARN "上次记录的加速站 ${cached} 本次不可用，重新并行探测"
+            WARN "上次记录的 ${cached} 本次偏慢或不可用，重新并行测速"
         fi
     fi
 
-    # 三个站并行探测，避免串行累加成 90 秒
+    # ── 直连 + 三个加速站，四路并行比吞吐，一次拿全再选最快 ──────────
+    # 串行测会叠加等待（最坏 4×15s），并行只需最慢那一路的时间。
     local tmpd="${GBOX_TMP}/.gbx_accel_$$"
     rm -rf "$tmpd"
     mkdir -p "$tmpd"
-    local pids=() a
+
+    (
+        local sp
+        sp=$(_gh_probe_speed "")
+        [ "${sp:-0}" -ge 20000 ] || exit 1
+        printf '%s D\n' "$sp" > "${tmpd}/_direct_src"
+    ) &
+    local pids=($!)
+
+    local a
     for a in "${GH_ACCELS[@]}"; do
         (
-            local t rest code size
-            t=$(curl -s -o /dev/null -w '%{time_total}|%{http_code}|%{size_download}' \
-                --connect-timeout 8 --max-time 20 \
-                "${a}/${_raw_base}/xy_ailg.sh" 2>/dev/null)
-            code="${t#*|}"
-            size="${code##*|}"
-            code="${code%%|*}"
-            [ "$code" = "200" ] || exit 1
-            [ -n "$size" ] && [ "$size" -gt 50000 ] 2>/dev/null || exit 1
-            printf '%s %s\n' "${t%%|*}" "$a" > "${tmpd}/$(printf '%s' "$a" | tr '/.:' '___')"
+            local sp
+            sp=$(_gh_probe_speed "$a")
+            [ "${sp:-0}" -ge 20000 ] || exit 1
+            printf '%s %s\n' "$sp" "$a" > "${tmpd}/$(printf '%s' "$a" | tr '/.:' '___')"
         ) &
         pids+=($!)
     done
@@ -480,36 +485,49 @@ setup_gh_base() {
             kill -0 "$p" 2>/dev/null && running=$((running + 1))
         done
         [ $running -eq 0 ] && break
-        _spin_line "${frames[$((i % 4))]}" "并行测试 GitHub 加速站…… 剩余 ${running} 个（已用 $((SECONDS - start))s）"
+        _spin_line "${frames[$((i % 4))]}" "并行比吞吐：直连 + ${#GH_ACCELS[@]} 个加速站…… 剩余 ${running} 个（已用 $((SECONDS - start))s）"
         i=$((i + 1))
         sleep 0.2
     done
     wait 2>/dev/null
     _clear_line
 
-    local ranked best extra
-    ranked=$(cat "${tmpd}"/* 2>/dev/null | sort -n | awk '{print $2}')
+    local ranked
+    ranked=$(cat "${tmpd}"/* 2>/dev/null | sort -rn)
     rm -rf "$tmpd"
 
     if [ -z "$ranked" ]; then
-        # GH_BASE 仍给一个前缀兜底，保证下载脚本本身还有机会
-        # 但 GH_PROXY_VALUE 必须留空：探测失败的站套到主脚本所有 GitHub 请求上，
-        # 会把本来直连能通的请求也一起拖死（v0.1.10 修）
-        WARN "加速站探测全部未通过，但仍会逐个尝试（不再直接放弃）"
-        GH_BASE="${GH_ACCELS[0]}/${_raw_base}"
+        GH_BASE="$_raw_base"
         GH_PROXY_VALUE=""
+        WARN "直连与加速站均不可用，仍会逐个尝试"
         echo ""
         return 1
     fi
 
-    best=$(printf '%s\n' "$ranked" | head -n1)
-    echo -e "  ${Green}✔${Font} 加速站可用：${best}"
-    extra=$(printf '%s\n' "$ranked" | tail -n +2 | tr '\n' ' ')
-    [ -n "$extra" ] && echo -e "     备选：${extra% }"
-    GH_BASE="${best}/${_raw_base}"
-    GH_PROXY_VALUE="${best}/"
+    local best_speed best_src all_list
+    best_speed=$(printf '%s\n' "$ranked" | head -n1 | awk '{print $1}')
+    best_src=$(printf '%s\n' "$ranked" | head -n1 | awk '{print $2}')
+    [ -z "$best_speed" ] && best_speed=0
 
-    if printf '%s\n' "$best" > "$cfile" 2>/dev/null; then
+    # 其余可用源做成备选列表，下载失败时自动换
+    all_list=$(printf '%s\n' "$ranked" | tail -n +2 | awk '{print $2}' | tr '\n' ' ')
+
+    if [ "$best_src" = "D" ]; then
+        GH_BASE="$_raw_base"
+        GH_PROXY_VALUE="https://"
+        GITHUB_OK=1
+        echo -e "  ${Green}✔${Font} 直连最快（$((best_speed / 1024)) KB/s），直接下载"
+        [ -n "$all_list" ] && echo -e "     备选加速站：${all_list% }"
+        echo ""
+        return 0
+    fi
+
+    echo -e "  ${Green}✔${Font} 采用加速站：${best_src}（$((best_speed / 1024)) KB/s）"
+    [ -n "$all_list" ] && echo -e "     备选：$([ -n "$all_list" ] && echo "$all_list" | sed 's/ D / 直连 /')"
+    GH_BASE="${best_src}/${_raw_base}"
+    GH_PROXY_VALUE="${best_src}/"
+
+    if printf '%s\n' "$best_src" > "$cfile" 2>/dev/null; then
         echo -e "     已记录到 ${cfile}"
     fi
     echo ""
@@ -670,6 +688,7 @@ fetch_one() {
                 "xy_ailg.sh")  grep -q "fuck_docker"    "${GBOX_TMP}/${file}" && ok=0 ;;
                 "xy_utils.sh") grep -q "setup_colors"   "${GBOX_TMP}/${file}" && ok=0 ;;
                 "xy_sync.sh")  grep -q "xy_emby_sync"   "${GBOX_TMP}/${file}" && ok=0 ;;
+                "share_resources.sh") grep -q "select_share_resources" "${GBOX_TMP}/${file}" && ok=0 ;;
             esac
             if [ $ok -eq 0 ]; then
                 PREFERRED_BASE="$base"

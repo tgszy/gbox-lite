@@ -2532,11 +2532,46 @@ function user_gbox() {
     echo "uninstall" > "$config_dir/sun-panel.txt"
     INFO "已设置不使用内置的sun-panel导航（精简版固定关闭）"
 
-    INFO "正在获取小雅资源清单 share_resources.sh（最多等 30 秒）..."
-    if curl -sSLf --max-time 30 -o ${GBOX_TMP}/share_resources.sh ${AILG_BASE}/share_resources.sh &> /dev/null; then
-        source ${GBOX_TMP}/share_resources.sh
+    # 小雅资源清单（7.7 KB）
+    # 原来直接从 AILG_BASE 拉、超时 30 秒：文件很小，慢的全是连接建立时间，
+    # 实测要 2 秒且经常等到上限。改为三个来源依次尝试，第一个命中就停：
+    #   ① install.sh 已经通过 GitHub 加速站下好的本地副本（最快，通常在 GBOX_TMP）
+    #   ② 加速站现拉一份（走 gh_proxy，与脚本下载同一条通道）
+    #   ③ 才回退 AILG_BASE 原源
+    local _sr_local="" _sr
+    for _sr in "${GBOX_TMP}/share_resources.sh" \
+               "$(dirname "$0")/share_resources.sh" \
+               "/etc/g-box/share_resources.sh"; do
+        [ -s "$_sr" ] && { _sr_local="$_sr"; break; }
+    done
+
+    if [ -z "$_sr_local" ]; then
+        INFO "正在获取小雅资源清单 share_resources.sh ……"
+        # gh_proxy 用 "https://" 表示直连，这种值不能当前缀拼
+        local _sr_prefix="" _sr_ok=""
+        case "${gh_proxy:-}" in
+            https://?*) _sr_prefix="$gh_proxy" ;;
+        esac
+        if [ -n "$_sr_prefix" ]; then
+            curl -sSLf --max-time 8 -o "${GBOX_TMP}/share_resources.sh" \
+                "${_sr_prefix}${AILG_BASE}/share_resources.sh" &> /dev/null && _sr_ok=1
+        fi
+        if [ -z "$_sr_ok" ]; then
+            curl -sSLf --max-time 8 -o "${GBOX_TMP}/share_resources.sh" \
+                "${AILG_BASE}/share_resources.sh" &> /dev/null && _sr_ok=1
+        fi
+        [ -n "$_sr_ok" ] && _sr_local="${GBOX_TMP}/share_resources.sh"
+    fi
+
+    if [ -n "$_sr_local" ]; then
+        # shellcheck disable=SC1090
+        source "$_sr_local"
         select_share_resources "$config_dir"
-        rm -f ${GBOX_TMP}/share_resources.sh
+        case "$_sr_local" in
+            "${GBOX_TMP}/"*) rm -f "$_sr_local" ;;
+        esac
+    else
+        WARN "未能获取小雅资源清单，跳过分享资源选择（不影响 115 资源使用）"
     fi
     
     ask_proxy_config
@@ -2580,8 +2615,21 @@ function user_gbox() {
     [ ! -s $config_dir/emby_server.txt ] && echo "http://127.0.0.1:6908" > $config_dir/emby_server.txt
 
     INFO "${Blue}哇塞！你的G-Box安装完成了！$NC"
+
+    # 登录信息连打 3 遍：手机窄屏 + 上面滚了一屏日志，只打一次基本等于没打，
+    # 用户往往是回头翻记录才看到（v0.1.12 改）
+    local _li
+    for _li in 1 2 3; do
+        echo ""
+        echo -e "${Green}┌─────────── G-Box 登录信息（第 ${_li}/3 遍）───────────┐${NC}"
+        echo -e "${Green}│${NC}  面板地址：${Blue}http://${localip}:4567${NC}"
+        echo -e "${Green}│${NC}  用户名　：${Blue}admin${NC}"
+        echo -e "${Green}│${NC}  密　码　：${Blue}admin${NC}"
+        echo -e "${Green}└──────────────────────────────────────────────┘${NC}"
+    done
+    echo ""
+
     INFO "${Blue}如果你没有配置mytoken.txt和myopentoken.txt文件，请登陆\033[1;35mhttp://${localip}:4567\033[0m网页在'账号-详情'中配置！$NC"
-    INFO "G-Box初始登陆${Green}用户名：admin\t密码：admin ${NC}"
 }
 
 
@@ -2853,60 +2901,111 @@ ask_proxy_config() {
 
 choose_mirrors() {
     [ -z "${config_dir}" ] && get_config_path
-    mirrors=(
-        "docker.io"
-        "docker.gbox.us.kg"
-        "hub.rat.dev"
+
+    # v0.1.12：精简为 5 个实测可用源；并行测速；凑够 2 个通过验证立刻停。
+    # 原实现是 11 个源串行、每个测 3 次 curl 再加一次 docker pull，最坏要 3 分钟以上。
+    local mirrors=(
         "docker.1ms.run"
-        "dk.nastool.de"
-        "docker.aidenxin.xyz"
-        "dockerhub.anzu.vip"
-        "proxy.1panel.live"
-        "freeno.xyz"
+        "hub.rat.dev"
+        "fresno.xyz"
         "docker.adysec.com"
-        "dockerhub.icu"
+        "dockerhub.anzu.vip"
     )
-    mirror_total_delays=()
 
-    if [ ! -f "${config_dir}/docker_mirrors.txt" ]; then
-        echo -e "\033[1;32m正在进行代理测速，为您选择最佳代理……\033[0m"
-        start_time=$SECONDS
-        for i in "${!mirrors[@]}"; do
-            total_delay=0
-            success=true
-            INFO "${mirrors[i]}代理点测速中……"
-            for n in {1..3}; do
-                output=$(
-                    curl -s -o /dev/null -w '%{time_total}' --head --request GET -m 10 "${mirrors[$i]}"
-                    [ $? -ne 0 ] && success=false && break
-                )
-                total_delay=$(echo "$total_delay + $output" | awk '{print $1 + $3}')
-            done
-            if $success && docker pull "${mirrors[$i]}/library/hello-world:latest" &> /dev/null; then
-                INFO "${mirrors[i]}代理可用，测试完成！"
-                mirror_total_delays+=("${mirrors[$i]}:$total_delay")
-                docker rmi "${mirrors[$i]}/library/hello-world:latest" &> /dev/null
-            else
-                INFO "${mirrors[i]}代理测试失败，将继续测试下一代理点！"
-            fi
+    if [ -s "${config_dir}/docker_mirrors.txt" ]; then
+        INFO "已有镜像源配置，跳过测速：${config_dir}/docker_mirrors.txt"
+        sed 's/^/      /' "${config_dir}/docker_mirrors.txt"
+        return 0
+    fi
+
+    echo -e "\033[1;32m正在并行测速 Docker 镜像源（共 ${#mirrors[@]} 个）……\033[0m"
+    local start_time=$SECONDS
+    local tmpd="${GBOX_TMP:-/tmp}/.gbx_mir_$$"
+    rm -rf "$tmpd"
+    mkdir -p "$tmpd"
+
+    local pids=() m
+    for m in "${mirrors[@]}"; do
+        (
+            local out code t
+            out=$(curl -s -o /dev/null -w '%{http_code}|%{time_total}' \
+                --connect-timeout 4 --max-time 8 "https://${m}/v2/" 2>/dev/null) || exit 1
+            code="${out%%|*}"
+            t="${out##*|}"
+            [ -z "$t" ] && exit 1
+            # Docker Registry 活着只会回 200/401/302/403；5xx、404 说明这站是坏的
+            case "$code" in
+                200|401|302|403) ;;
+                *) exit 1 ;;
+            esac
+            awk -v t="$t" 'BEGIN{ if (t+0 <= 0) exit 1 }' || exit 1
+            printf '%s %s\n' "$t" "$m" > "${tmpd}/$(printf '%s' "$m" | tr '/.:' '___')"
+        ) &
+        pids+=($!)
+    done
+
+    local i=0 frames=('|' '/' '-' '\')
+    while :; do
+        local running=0 p
+        for p in "${pids[@]}"; do
+            kill -0 "$p" 2>/dev/null && running=$((running + 1))
         done
+        [ $running -eq 0 ] && break
+        printf "\r\033[2K  %s 镜像源测速中…… 剩余 %d 个（已用 %ds）" \
+            "${frames[$((i % 4))]}" "$running" "$((SECONDS - start_time))"
+        i=$((i + 1))
+        sleep 0.2
+    done
+    wait 2>/dev/null
+    printf "\r\033[2K"
 
-        if [ ${#mirror_total_delays[@]} -eq 0 ]; then
-            echo -e "\033[1;31m所有代理测试失败，检查网络或配置可用代理后重新运行脚本，请从主菜单手动退出！\033[0m"
-        else
-            sorted_mirrors=$(for entry in "${mirror_total_delays[@]}"; do echo $entry; done | sort -t: -k2 -n)
-            echo "$sorted_mirrors" | head -n 2 | awk -F: '{print $1}' > "${config_dir}/docker_mirrors.txt"
-            echo -e "\033[1;32m已为您选取两个最佳代理点并添加到了${config_dir}/docker_mirrors.txt文件中：\033[0m"
-            cat "${config_dir}/docker_mirrors.txt"
-        fi
+    local ranked
+    ranked=$(cat "${tmpd}"/* 2>/dev/null | sort -n | awk '{print $2}')
+    rm -rf "$tmpd"
 
-        end_time=$SECONDS
-        execution_time=$((end_time - start_time))
-        minutes=$((execution_time / 60))
-        seconds=$((execution_time % 60))
-        echo "代理测速用时：${minutes} 分 ${seconds} 秒"
+    if [ -z "$ranked" ]; then
+        echo -e "\033[1;31m所有镜像源均不可达，将保持直连。请检查网络后重新运行脚本。\033[0m"
+        return 1
+    fi
+
+    # 按响应速度从快到慢做真实拉取验证，凑够 2 个立刻停
+    local picked=() src
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        INFO "按响应速度做真实拉取验证（凑够 2 个即停）"
+        while IFS= read -r src; do
+            [ -z "$src" ] && continue
+            [ ${#picked[@]} -ge 2 ] && break
+            printf "\r\033[2K  验证 %s ……" "$src"
+            if timeout 90 docker pull "${src}/library/hello-world:latest" >/dev/null 2>&1; then
+                picked+=("$src")
+                docker rmi "${src}/library/hello-world:latest" >/dev/null 2>&1
+            fi
+        done <<< "$ranked"
+        printf "\r\033[2K"
+    else
+        INFO "当前环境没有可用的 docker，按响应速度直接取前 2 个"
+        while IFS= read -r src; do
+            [ -z "$src" ] && continue
+            picked+=("$src")
+            [ ${#picked[@]} -ge 2 ] && break
+        done <<< "$ranked"
+    fi
+
+    if [ ${#picked[@]} -eq 0 ]; then
+        echo -e "\033[1;31m候选源均未通过拉取验证，将保持直连。\033[0m"
+        return 1
+    fi
+
+    mkdir -p "$config_dir" 2>/dev/null
+    printf '%s\n' "${picked[@]}" > "${config_dir}/docker_mirrors.txt"
+    echo -e "\033[1;32m已选取 ${#picked[@]} 个可用镜像源 → ${config_dir}/docker_mirrors.txt\033[0m"
+    sed 's/^/      /' "${config_dir}/docker_mirrors.txt"
+
+    local execution_time=$((SECONDS - start_time))
+    echo "镜像源测速用时：$((execution_time / 60)) 分 $((execution_time % 60)) 秒"
+    if [ -t 0 ]; then
         read -n 1 -s -p "$(echo -e "\033[1;32m按任意键继续！\n\033[0m")"
-    fi 
+    fi
 }
 
 
