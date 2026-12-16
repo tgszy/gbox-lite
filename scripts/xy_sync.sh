@@ -264,7 +264,13 @@ function xy_emby_sync() {
 
     while true; do
         show_menu
-        read -p "请输入目录选项: " user_choice
+        # read 在 EOF（无 tty、cron、bash < 脚本）时返回非 0 却不给值，
+        # 不判断就会 clear+printf 空转刷屏，CPU 打满
+        if ! read -p "请输入目录选项: " user_choice; then
+            echo ""
+            echo "检测到非交互输入（EOF），已退出菜单"
+            break
+        fi
         process_selection "$user_choice"
         if [[ $? -eq 1 ]]; then
             break # Exit loop if process_selection returns 1 (user entered 0)

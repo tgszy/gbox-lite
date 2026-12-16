@@ -222,7 +222,11 @@ select_share_resources() {
     # 显示交互式菜单
     while true; do
         show_share_menu
-        read -p "请输入选项: " choice
+        # 同 xy_sync：EOF 时必须退出，否则会 clear+printf 无限刷屏
+        if ! read -p "请输入选项: " choice; then
+            echo ""
+            break
+        fi
         process_share_selection "$choice"
         if [ $? -eq 1 ]; then
             break

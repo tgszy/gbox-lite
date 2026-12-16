@@ -222,20 +222,25 @@ function get_emby_image() {
 
 function get_config_path() {
     images=("ailg/alist" "xiaoyaliu/alist" "ailg/g-box")
-    results=()
+    # 用两个平行数组存容器名和配置目录：
+    # 原来 results+=("$name $dir") 再用 awk '{print $2}' 切回来，配置目录含空格时会被截断，
+    # 而截断后的值会一路传到 rm -rf 和 docker -v
+    local -a res_names=()
+    local -a res_dirs=()
     local container_name  # 声明为局部变量
     for image in "${images[@]}"; do
         while IFS= read -r line; do
-            container_name=$(echo $line | awk '{print $NF}')
+            container_name=$(printf '%s' "$line" | awk '{print $NF}')
             if command -v jq > /dev/null 2>&1; then
                 config_dir=$(docker inspect $container_name | jq -r '.[].Mounts[] | select(.Destination=="/data") | .Source')
             else
                 config_dir=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$container_name")
             fi
-            results+=("$container_name $config_dir")
+            res_names+=("$container_name")
+            res_dirs+=("$config_dir")
         done < <(docker ps -a | grep "$image")
     done
-    if [ ${#results[@]} -eq 0 ]; then
+    if [ ${#res_names[@]} -eq 0 ]; then
         # 容器可能已被删除，但宿主机上的数据还在：先找遗留目录，别让用户从零开始
         local _legacy _first
         _legacy=$(detect_legacy_config_dir 2>/dev/null)
@@ -248,12 +253,12 @@ function get_config_path() {
         else
             ask_install_path "/etc/xiaoya" "alist/g-box 配置目录"
         fi
-    elif [ ${#results[@]} -eq 1 ]; then
-        docker_name=$(echo "${results[0]}" | awk '{print $1}')
-        config_dir=$(echo "${results[0]}" | awk '{print $2}')
+    elif [ ${#res_names[@]} -eq 1 ]; then
+        docker_name="${res_names[0]}"
+        config_dir="${res_dirs[0]}"
     else
-        for i in "${!results[@]}"; do
-            printf "[ %-1d ] 容器名: \033[1;33m%-20s\033[0m 配置路径: \033[1;33m%s\033[0m\n" $((i+1)) $(echo "${results[$i]}" | awk '{print $1}') $(echo "${results[$i]}" | awk '{print $2}')
+        for i in "${!res_names[@]}"; do
+            printf "[ %-1d ] 容器名: \033[1;33m%-20s\033[0m 配置路径: \033[1;33m%s\033[0m\n" $((i+1)) "${res_names[$i]}" "${res_dirs[$i]}"
         done
         t=15
         while [[ -z "$choice" && $t -gt 0 ]]; do
@@ -263,8 +268,8 @@ function get_config_path() {
             t=$((t - 1))
         done
         choice=${choice:-1}
-        docker_name=$(echo "${results[$((choice-1))]}" | awk '{print $1}')
-        config_dir=$(echo "${results[$((choice-1))]}" | awk '{print $2}')
+        docker_name="${res_names[$((choice-1))]}"
+        config_dir="${res_dirs[$((choice-1))]}"
     fi
     echo -e "\033[1;37m你选择的alist容器是：\033[1;35m$docker_name\033[0m"
     echo -e "\033[1;37m你选择的配置目录是：\033[1;35m$config_dir\033[0m"
@@ -663,7 +668,7 @@ function user_emby_fast() {
     fi
 
     echo "$local_size $remote_size $image_dir/$emby_ailg $media_dir"
-    mount | grep $media_dir && umount $media_dir
+    mount | grep -qF "$media_dir" && umount "$media_dir"
     if [ "$local_size" -eq "$remote_size" ]; then
         if [ -f "$image_dir/$emby_img" ]; then
             docker run -i --privileged --rm --net=host -v ${image_dir}:/ailg -v $media_dir:/mount_emby ailg/ggbond:latest \
@@ -905,7 +910,12 @@ img_uninstall() {
             done
 
             while :; do
-                read -erp "输入序号：" img_select
+                read -erp "输入序号：" img_select || { clear; return 0; }
+                # 先校验是纯数字：非数字直接比较会报 integer expression expected，EOF 时还会死循环
+                if [[ ! "${img_select}" =~ ^[0-9]+$ ]]; then
+                    ERROR "请输入数字序号（1-${#img_order[@]}）"
+                    continue
+                fi
                 if [ "${img_select}" -gt 0 ] && [ "${img_select}" -le ${#img_order[@]} ]; then
                     emby_name=${img_order[$((img_select - 1))]}
                     media_path=""
@@ -1179,7 +1189,12 @@ mount_img() {
             fi
 
             while :; do
-                read -erp "输入序号：" img_select
+                read -erp "输入序号：" img_select || { clear; return 0; }
+                # 先校验是纯数字：非数字直接比较会报 integer expression expected，EOF 时还会死循环
+                if [[ ! "${img_select}" =~ ^[0-9]+$ ]]; then
+                    ERROR "请输入数字序号（1-${#img_order[@]}）"
+                    continue
+                fi
                 if [ "${img_select}" -gt 0 ] && [ "${img_select}" -le ${#img_order[@]} ]; then
                     emby_name=${img_order[$((img_select - 1))]}
                     img_path=""
@@ -1664,7 +1679,9 @@ manage_auto_mount() {
             break
             ;;
         2)
-            local auto_images=($(parse_auto_mount_images))
+            local -a auto_images=()
+            # 用 mapfile 读入：$(...) 未加引号会按空格拆开路径，且会吞掉函数返回码
+            mapfile -t auto_images < <(parse_auto_mount_images)
 
             if [ ${#auto_images[@]} -eq 0 ]; then
                 WARN "未找到任何开机自动挂载配置"
@@ -1732,7 +1749,7 @@ manage_auto_mount() {
                     read -n 1 -rp "按任意键继续"
                     break
                 else
-                    ERROR "输入错误，请输入 0-$((auto_images_count)) 或 b 返回"
+                    ERROR "输入错误，请输入 0-${#auto_images[@]} 或 b 返回"
                 fi
             done
             break
@@ -1813,7 +1830,12 @@ expand_img() {
             printf "[ 0 ] \033[1;33m手动输入需要扩容的${expand_type}镜像的完整路径\n\033[0m"
 
             while :; do
-                read -erp "输入序号：" img_select
+                read -erp "输入序号：" img_select || { clear; return 0; }
+                # 先校验是纯数字：非数字直接比较会报 integer expression expected，EOF 时还会死循环
+                if [[ ! "${img_select}" =~ ^[0-9]+$ ]]; then
+                    ERROR "请输入数字序号（1-${#img_order[@]}）"
+                    continue
+                fi
                 if [ "${img_select}" -gt 0 ] && [ "${img_select}" -le ${#img_order[@]} ]; then
                     selected_entry=${img_order[$((img_select - 1))]}
                     emby_name=${selected_entry%%:*}
@@ -2057,12 +2079,16 @@ function add_player() {
             ERROR "未输入容器名称，请重新输入！"
             continue
         fi
-        if ! docker ps | grep -q "$container_name"; then
+        # -x 精确匹配：原来 `docker ps | grep -q emby` 会把 emby2 也认成存在
+        if ! docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$container_name"; then
             ERROR "未找到容器，请重新输入！"
             continue
-        else
-            break
         fi
+        if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$container_name"; then
+            WARN "容器 ${container_name} 存在但未运行，请先启动它再添加播放器"
+            continue
+        fi
+        break
     done
         
     WARN "如果您的Emby容器已安装第三方播放器，请勿重复安装；继续请按 y，恢复原样按 r，其他键返回主菜单"
@@ -2073,7 +2099,12 @@ function add_player() {
     elif [[ "$add_player_choice" != [Yy] ]]; then
         return 0
     fi
-    INDEX_FILE=$(docker exec "$container_name" sh -c "find /system /app /opt -name index.html 2>/dev/null")
+    # find 可能命中多个 index.html（dashboard-ui 与其它页面），多行结果会让后面的
+    # docker cp 直接失败。优先取 dashboard-ui 那份，没有再退回第一条
+    INDEX_FILE=$(docker exec "$container_name" sh -c "find /system /app /opt -name index.html -path '*dashboard-ui*' 2>/dev/null | head -n1")
+    if [ -z "$INDEX_FILE" ]; then
+        INDEX_FILE=$(docker exec "$container_name" sh -c "find /system /app /opt -name index.html 2>/dev/null | head -n1")
+    fi
     
     if [ -z "$INDEX_FILE" ]; then
         ERROR "未在您的容器中找到index.html路径，操作取消"
@@ -2083,12 +2114,26 @@ function add_player() {
     INDEX_DIR=$(dirname "$INDEX_FILE")
 
     if [ "$restore_player" == "1" ]; then
-        if [ -f "${INDEX_FILE}.bak" ]; then
-            docker exec "$container_name" sh -c "cp -f \"${INDEX_FILE}.bak\" \"$INDEX_FILE\"" >/dev/null 2>&1
-        else
-            docker exec "$container_name" sh -c "sed -i 's|<script src=\"externalPlayer.js\" defer></script>||g' $INDEX_FILE"
+        # 备份文件在容器里，宿主上 [ -f ] 永远为假 —— 原来这里永远走 sed 分支
+        if docker exec "$container_name" sh -c "[ -f \"${INDEX_FILE}.bak\" ]" >/dev/null 2>&1; then
+            if docker exec "$container_name" sh -c "cp -f \"${INDEX_FILE}.bak\" \"${INDEX_FILE}\"" >/dev/null 2>&1; then
+                INFO "恢复成功！已用备份覆盖回原文件"
+                return 0
+            fi
+            ERROR "恢复失败！您可能要重新安装${container_name}容器！"
+            return 1
         fi
-        [ $? -eq 0 ] && INFO "恢复成功！" || ERROR "恢复失败！您可能要重新安装${container_name}容器！"
+        if docker exec "$container_name" sh -c "sed -i 's|<script src=\"externalPlayer.js\" defer></script>||g' \"${INDEX_FILE}\"" >/dev/null 2>&1; then
+            INFO "恢复成功！未找到备份，已直接移除注入的脚本标签"
+            return 0
+        fi
+        ERROR "恢复失败！您可能要重新安装${container_name}容器！"
+        return 1
+    fi
+
+    # 幂等：已经注入过就不要再叠一层（原来重复执行会在 </body> 前叠两个 script）
+    if docker exec "$container_name" sh -c "grep -q 'externalPlayer.js' \"${INDEX_FILE}\"" >/dev/null 2>&1; then
+        INFO "检测到已注入过第三方播放器，跳过本次操作（需要还原请按 r）"
         return 0
     fi
 
@@ -2104,7 +2149,9 @@ function add_player() {
     if [ -f "${GBOX_TMP}/externalPlayer.js" ]; then
         if grep -q "embyPot" "${GBOX_TMP}/externalPlayer.js"; then
             docker cp "${GBOX_TMP}/externalPlayer.js" "$container_name":"$INDEX_DIR/externalPlayer.js"
-            docker exec "$container_name" sh -c "cp \"$INDEX_FILE\" \"${INDEX_FILE}.bak\""
+            # 只在第一次生成备份：无条件 cp 会把"已注入"的版本备份进去，
+            # 之后再按 r 就恢复不出干净原件了
+            docker exec "$container_name" sh -c "[ -f \"${INDEX_FILE}.bak\" ] || cp \"${INDEX_FILE}\" \"${INDEX_FILE}.bak\""
             INFO "备份文件：${INDEX_FILE}.bak"
             docker exec "$container_name" sh -c "sed -i 's|</body>|<script src=\"externalPlayer.js\" defer></script></body>|g' \"$INDEX_FILE\""
             INFO "第三方播放器添加成功！"
@@ -2142,7 +2189,7 @@ fix_docker() {
             else
                 . + {"registry-mirrors": $urls}
             end
-        ' "$DOCKER_CONFIG_FILE" > tmp.$$.json && mv tmp.$$.json "$DOCKER_CONFIG_FILE"
+        ' "$DOCKER_CONFIG_FILE" > "${GBOX_TMP}/dockerd.$$.json" && mv "${GBOX_TMP}/dockerd.$$.json" "$DOCKER_CONFIG_FILE"
     }
 
     clear
@@ -2402,7 +2449,8 @@ function user_gbox() {
                     continue
                 fi
 
-                if [ ! -d "$host_path" ]; then
+                # 用 -e 不用 -d：允许挂单个文件（.strm / 配置文件），原来以 -d 判定会把合法文件挂载整批丢弃
+                if [ ! -e "$host_path" ]; then
                     WARN "宿主机路径 $host_path 不存在，中止处理 diy_mount.txt 文件"
                     mount_valid=false
                     break
@@ -3131,8 +3179,9 @@ update_data() {
         local files=("version.txt" "index.zip" "update.zip" "tvbox.zip" "strm.zip")
         local download_dir="/www/data"
 
-        mkdir -p "${GBOX_TMP:?}/data"
-        cd "${GBOX_TMP:?}/data"
+        mkdir -p "${GBOX_TMP:?}/data" || return 1
+        cd "${GBOX_TMP:?}/data" || return 1
+        [ "$(pwd)" = "${GBOX_TMP:?}/data" ] || { ERROR "无法进入 ${GBOX_TMP}/data，已中止"; return 1; }
         rm -rf "${GBOX_TMP:?}/data"/*
 
         all_success=1
@@ -3972,9 +4021,13 @@ _et_ok() {
             [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge "$GBOX_EMBY_DB_CONN" ] ;;
         LibraryMonitorDelaySeconds)
             [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 300 ] ;;
-        EnableSqLiteMmio|IsBehindProxy)
+        EnableSqLiteMmio)
             [ "$lv" = "true" ] ;;
-        VacuumDatabaseOnShutdown)
+        ProxyHeaderMode)
+            # 4.9 默认 RemoteAddressesOnly；同机反代时 socket IP 是 127.0.0.1，
+            # 这个默认值会直接丢弃 X-Forwarded-For
+            [ "$lv" = "alladdresses" ] ;;
+        VacuumDatabaseOnStartup)
             [ "$lv" = "false" ] ;;
         CoverArt)
             [ "$v" != "expired" ] ;;
@@ -3992,6 +4045,10 @@ _et_disp() {
         expired)          echo "过期" ;;
         absent)           echo "未安装" ;;
         ok)               echo "在用" ;;
+        AllAddresses)     echo "全部地址" ;;
+        RemoteAddressesOnly) echo "仅远程地址" ;;
+        LanAddressesOnly) echo "仅局域网地址" ;;
+        None)             echo "不信任代理头" ;;
         "")               echo "未配置" ;;
         *)                echo "$1" ;;
     esac
@@ -4022,27 +4079,31 @@ emby_tune_49() {
     mem_mb=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
     cores=$(nproc 2>/dev/null || echo "?")
 
-    local -a keys=(DatabaseCacheSizeMB MaxLibraryDbConnections EnableSqLiteMmio IsBehindProxy LibraryMonitorDelaySeconds VacuumDatabaseOnShutdown)
-    local -a want=("$GBOX_EMBY_DB_CACHE" "$GBOX_EMBY_DB_CONN" true true 300 false gone)
+    # 字段名以 Emby 4.9 的 ServerConfiguration 为准，逐个在真实 system.xml 里核对过：
+    #  - 不存在 VacuumDatabaseOnShutdown，Emby 只在启动时 VACUUM，字段是 VacuumDatabaseOnStartup
+    #  - 客户端 IP 的真开关是 ProxyHeaderMode（枚举），IsBehindProxy 只影响 RequireHttps 的重定向判断
+    #  - MaxLibraryDbConnections 在 Emby 4.10 已被移除，本项仅对 4.9 生效
+    local -a keys=(DatabaseCacheSizeMB MaxLibraryDbConnections EnableSqLiteMmio ProxyHeaderMode LibraryMonitorDelaySeconds VacuumDatabaseOnStartup)
+    local -a want=("$GBOX_EMBY_DB_CACHE" "$GBOX_EMBY_DB_CONN" true AllAddresses 300 false gone)
     local -a label=(
         "数据库缓存        "
         "库连接数          "
         "SQLite 内存映射   "
-        "反向代理模式      "
+        "反代客户端识别    "
         "库监控延迟        "
-        "关机全量优化      "
+        "启动全量整理      "
         "CoverArt 过期插件 "
     )
     # 单位，和 keys/want 一一对应
     local -a unit=(" MB" " 条" "" "" " 秒" "" "")
     # 每一项下方的一行说明，跟 label 一一对应
     local -a desc=(
-        "库比缓存大得多时反复回盘，列表每滚一屏都要读一次盘"
-        "媒体库多、并发查询会排队，加连接就是加并发窗口"
+        "库比缓存大得多时反复回盘，列表每滚一屏都要读一次盘（4.10 仍有效）"
+        "媒体库多、并发查询会排队，加连接就是加并发窗口（仅 4.9，4.10 已移除该字段）"
         "NVMe 阵列上 mmap 比普通 read 少一次拷贝，库大时收益明显"
-        "走 Lucky 反代后不设，Emby 会把所有客户端认成同一个 IP"
+        "同机反代时默认值会丢掉 X-Forwarded-For，外网客户端全被认成同一个 IP"
         "爬虫正往同一个 img 写图，监控太灵敏会反复触发库刷新"
-        "库越大关机越久，全量整理能拖上几分钟"
+        "Emby 只在启动时做 VACUUM，库越大启动越慢，重启后第一次播放要等"
         "过期插件每个图片请求都报一次错，日志刷到上千条，出图自然慢"
     )
 
@@ -4186,8 +4247,7 @@ emby_tune_49() {
             continue
         fi
         if [ -z "${cur[$i]}" ]; then
-            WARN "${keys[$i]} 在当前 system.xml 里未找到，已跳过。"
-            continue
+            INFO "${keys[$i]} 在当前 system.xml 里还没有，将插入到 ServerConfiguration 末尾。"
         fi
         args+=("${keys[$i]}" "${want[$i]}")
     done
@@ -4200,7 +4260,8 @@ emby_tune_49() {
     local ts
     ts=$(date +%Y%m%d_%H%M%S)
 
-    [ -z "${config_dir}" ] && get_config_path >/dev/null 2>&1
+    # 只吞 stderr：整段 >/dev/null 会把 get_config_path 里的交互提示也吞掉，用户会以为卡住
+    [ -z "${config_dir}" ] && get_config_path 2>/dev/null
     if [ "${#args[@]}" -gt 0 ] && [ -n "${config_dir}" ] && [ -d "${config_dir}" ]; then
         if docker cp "${emby_name}:${cfg_dir}/config/system.xml" "${config_dir}/system.xml.bak_${ts}" >/dev/null 2>&1; then
             INFO "已在宿主留档：${config_dir}/system.xml.bak_${ts}"
@@ -4217,7 +4278,14 @@ emby_tune_49() {
         cp "$sys" "$tmp" || exit 1
         while [ $# -ge 2 ]; do
             k="$1"; v="$2"; shift 2
-            sed "s|<${k}>[^<]*</${k}>|<${k}>${v}</${k}>|" "$tmp" > "${tmp}.n" || exit 1
+            if grep -q "<${k}>" "$tmp"; then
+                sed "s|<${k}>[^<]*</${k}>|<${k}>${v}</${k}>|" "$tmp" > "${tmp}.n" || exit 1
+            else
+                # 字段不存在（系统里没落盘过）：插到 </ServerConfiguration> 前。
+                # 原来只做替换，标签不存在时 sed 静默返回 0，界面却报"写入成功"但值没变
+                sed "s|</ServerConfiguration>|<${k}>${v}</${k}></ServerConfiguration>|" "$tmp" > "${tmp}.n" || exit 1
+                grep -q "<${k}>" "${tmp}.n" || exit 1
+            fi
             mv "${tmp}.n" "$tmp" || exit 1
         done
         cat "$tmp" > "$sys" || exit 1
@@ -4249,12 +4317,22 @@ emby_tune_49() {
         return 1
     fi
 
-    local j
-    for j in $(seq 1 30); do
-        docker exec "$emby_name" sh -c '[ -f "$1/config/system.xml" ]' _ "$cfg_dir" >/dev/null 2>&1 && break
+    # 原来只等 system.xml 存在（它本来就在，等于没等）+ sleep 5。
+    # 大库 Emby 重启后要 30~90 秒才响应 HTTP，用户此刻点播放会以为"还是很慢"。
+    # 这里改成轮询端口，最多 120 秒
+    local j ready=0
+    for j in $(seq 1 60); do
+        if docker exec "$emby_name" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8096' >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
         sleep 2
     done
-    sleep 5
+    if [ "$ready" = "1" ]; then
+        INFO "Emby 已恢复响应（约 $((j * 2)) 秒）"
+    else
+        WARN "Emby 120 秒内未响应 8096 端口，可能还在启动，或 HTTP 端口被改过，请稍后手动确认"
+    fi
 
     echo -e ""
     echo -e "———————————————————— \033[1;33m执 行 结 果\033[0m ————————————————————"

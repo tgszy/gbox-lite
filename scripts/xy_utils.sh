@@ -62,6 +62,7 @@ setup_colors() {
     Green="\033[1;32m"
     Red="\033[1;31m"
     Yellow="\033[1;33m"
+    Cyan="\033[1;36m"
     NC="\033[0m"
     INFO="[${Green}INFO${NC}]"
     ERROR="[${Red}ERROR${NC}]"
@@ -801,61 +802,60 @@ restore_containers() {
         local network_mode=$(echo "$container_json" | jq -r '.HostConfig.NetworkMode')
         local restart_policy=$(echo "$container_json" | jq -r '.HostConfig.RestartPolicy.Name')
         
-        local mounts=""
+        # 全部用数组拼 docker run 参数，不再拼字符串交给 eval：
+        # 挂载路径/环境变量里出现空格、引号、"$()" 时，拼字符串会被拆坏（静默少挂载/少变量），
+        # 严重时后半句会被当成命令在宿主执行
+        local -a cmd=(docker run -d --name "$name")
+        
+        local mount source destination type vol_name
         while read -r mount; do
-            local source=$(echo "$mount" | jq -r '.Source')
-            local destination=$(echo "$mount" | jq -r '.Destination')
-            local type=$(echo "$mount" | jq -r '.Type')
-            local vol_name=$(echo "$mount" | jq -r '.Name')
+            source=$(echo "$mount" | jq -r '.Source // empty')
+            destination=$(echo "$mount" | jq -r '.Destination // empty')
+            type=$(echo "$mount" | jq -r '.Type // empty')
+            vol_name=$(echo "$mount" | jq -r '.Name // empty')
             
             if [ "$type" != "volume" ] || [ -n "$vol_name" ]; then
                 if [[ "$source" != *"@docker/volumes"* ]]; then
-                    [ -n "$source" ] && [ -n "$destination" ] && mounts="$mounts -v $source:$destination"
+                    [ -n "$source" ] && [ -n "$destination" ] && cmd+=(-v "$source:$destination")
                 fi
             fi
         done < <(echo "$container_json" | jq -c '.Mounts[]?')
         
-        local env_vars=""
-        while read -r env; do
-            [ -n "$env" ] && env_vars="$env_vars -e \"$env\""
-        done < <(echo "$container_json" | jq -r '.Config.Env[]?')
+        local env
+        while IFS= read -r env; do
+            [ -n "$env" ] && cmd+=(-e "$env")
+        done < <(echo "$container_json" | jq -r '.Config.Env[]? | select(. != null)')
         
-        local ports=""
-        local port_bindings=$(echo "$container_json" | jq -r '.HostConfig.PortBindings')
+        local port_bindings container_port host_port port_mapping
+        port_bindings=$(echo "$container_json" | jq -r '.HostConfig.PortBindings')
         if [ "$port_bindings" != "null" ] && [ "$port_bindings" != "{}" ]; then
             while read -r port_mapping; do
-                local container_port=$(echo "$port_mapping" | cut -d: -f1)
-                local host_port=$(echo "$port_mapping" | cut -d: -f2)
-                [ -n "$container_port" ] && [ -n "$host_port" ] && ports="$ports -p $host_port:$container_port"
+                container_port=$(echo "$port_mapping" | cut -d: -f1)
+                host_port=$(echo "$port_mapping" | cut -d: -f2)
+                [ -n "$container_port" ] && [ -n "$host_port" ] && cmd+=(-p "$host_port:$container_port")
             done < <(echo "$port_bindings" | jq -r 'to_entries[] | "\(.key):\(.value[0].HostPort)"')
         fi
         
-        local privileged=$(echo "$container_json" | jq -r '.HostConfig.Privileged')
-        local privileged_param=""
-        [ "$privileged" = "true" ] && privileged_param="--privileged"
-        
-        local run_cmd="docker run -d --name \"$name\" $privileged_param"
+        local privileged
+        privileged=$(echo "$container_json" | jq -r '.HostConfig.Privileged')
+        [ "$privileged" = "true" ] && cmd+=(--privileged)
         
         if [ "$network_mode" = "host" ]; then
-            run_cmd="$run_cmd --net=host"
+            cmd+=(--net=host)
         elif [ -n "$network_mode" ] && [ "$network_mode" != "default" ]; then
-            run_cmd="$run_cmd --net=$network_mode"
+            cmd+=(--net="$network_mode")
         fi
         
         if [ -n "$restart_policy" ] && [ "$restart_policy" != "no" ]; then
-            run_cmd="$run_cmd --restart=$restart_policy"
+            cmd+=(--restart="$restart_policy")
         fi
         
-        [ -n "$mounts" ] && run_cmd="$run_cmd $mounts"
-        [ -n "$env_vars" ] && run_cmd="$run_cmd $env_vars"
-        [ -n "$ports" ] && run_cmd="$run_cmd $ports"
-        
-        run_cmd="$run_cmd $image_name"
+        cmd+=("$image_name")
         
         
         container_status=$(echo "$container_json" | jq -r '.State.Status')
         INFO "恢复容器 $name..."
-        if eval "$run_cmd"; then
+        if "${cmd[@]}"; then
             if [ "$container_status" = "running" ]; then
                 INFO "容器 $name 恢复并启动成功"
             else
@@ -883,44 +883,40 @@ restore_containers() {
 
 restore_containers_simple() {
     function restore_single_container() {
-        local run_cmd="docker run -d --name \"$container_name\""
+        # 用数组而不是拼字符串 + eval：路径/环境变量里的空格、引号、$() 会被 eval 拆坏甚至执行
+        local -a cmd=(docker run -d --name "$container_name")
         
         if [ "$network_mode" = "host" ]; then
-            run_cmd="$run_cmd --net=host"
+            cmd+=(--net=host)
         elif [ -n "$network_mode" ] && [ "$network_mode" != "default" ]; then
-            run_cmd="$run_cmd --net=$network_mode"
+            cmd+=(--net="$network_mode")
         fi
         
         if [ -n "$restart_policy" ] && [ "$restart_policy" != "no" ]; then
-            run_cmd="$run_cmd --restart=$restart_policy"
+            cmd+=(--restart="$restart_policy")
         fi
         
         if [ "$privileged" = "true" ]; then
-            run_cmd="$run_cmd --privileged"
+            cmd+=(--privileged)
         fi
         
-        for mount in $mounts; do
-            if [[ "$mount" == *":"* ]]; then
-                run_cmd="$run_cmd -v $mount"
-            fi
+        local m e p
+        for m in "${mounts[@]}"; do
+            [[ "$m" == *":"* ]] && cmd+=(-v "$m")
         done
         
-        for env in $env_vars; do
-            if [ -n "$env" ]; then
-                run_cmd="$run_cmd -e \"$env\""
-            fi
+        for e in "${env_vars[@]}"; do
+            [ -n "$e" ] && cmd+=(-e "$e")
         done
         
-        for port in $ports; do
-            if [[ "$port" == *":"* ]]; then
-                run_cmd="$run_cmd -p $port"
-            fi
+        for p in "${ports[@]}"; do
+            [[ "$p" == *":"* ]] && cmd+=(-p "$p")
         done
         
-        run_cmd="$run_cmd $image_name"
+        cmd+=("$image_name")
         
         INFO "恢复容器 $container_name..."
-        if eval "$run_cmd"; then
+        if "${cmd[@]}"; then
             if [ "$container_status" = "running" ]; then
                 INFO "容器 $container_name 恢复并启动成功"
             else
@@ -945,9 +941,10 @@ restore_containers_simple() {
     local network_mode=""
     local restart_policy=""
     local privileged=""
-    local mounts=""
-    local env_vars=""
-    local ports=""
+    # 用数组存：原来是 mounts="$line" 覆盖赋值，一个容器有多个挂载/环境变量时只留下最后一个
+    local -a mounts=()
+    local -a env_vars=()
+    local -a ports=()
     local in_mounts=0
     local in_env=0
     local in_ports=0
@@ -961,9 +958,9 @@ restore_containers_simple() {
                 network_mode=""
                 restart_policy=""
                 privileged=""
-                mounts=""
-                env_vars=""
-                ports=""
+                mounts=()
+                env_vars=()
+                ports=()
             fi
             container_name="${line#CONTAINER_NAME=}"
         elif [[ "$line" == NETWORK_MODE=* ]]; then
@@ -992,16 +989,16 @@ restore_containers_simple() {
             network_mode=""
             restart_policy=""
             privileged=""
-            mounts=""
-            env_vars=""
-            ports=""
+            mounts=()
+            env_vars=()
+            ports=()
             container_status=""
         elif [ $in_mounts -eq 1 ]; then
-            mounts="$line"
+            mounts+=("$line")
         elif [ $in_env -eq 1 ]; then
-            env_vars="$line"
+            env_vars+=("$line")
         elif [ $in_ports -eq 1 ]; then
-            ports="$line"
+            ports+=("$line")
         fi
     done < "$containers_file"
     
@@ -1846,7 +1843,9 @@ cleanup_invalid_loops() {
     local loop_devices=$(losetup -a)
     local cleaned_count=0
     
-    echo "$loop_devices" | while IFS= read -r line; do
+    # 用进程替换而不是管道：管道会开子 shell，cleaned_count 的累加在父 shell 里恒为 0，
+    # 清理成功了也永远报"未发现需要清理"
+    while IFS= read -r line; do
         if [ -z "$line" ]; then
             continue
         fi
@@ -1904,9 +1903,9 @@ cleanup_invalid_loops() {
             fi
         fi
         
-    done
+    done < <(printf '%s\n' "$loop_devices")
     
-    if [ $cleaned_count -gt 0 ]; then
+    if [ "$cleaned_count" -gt 0 ]; then
         INFO "清理完成，共清理了 $cleaned_count 个无效的loop设备" >&2
     else
         INFO "未发现需要清理的无效loop设备" >&2
@@ -2035,7 +2034,9 @@ smart_bind_loop_device() {
     INFO "开始智能绑定loop设备: $img_file" >&2
     
     # 先清理无效的loop设备
-    cleanup_invalid_loops
+    # 必须把当前 img 传进去：不传的话 protected_loops 为空，
+    # .loop 状态文件一旦丢失，正在播放的 img 会被 umount -l + losetup -d 直接摘掉
+    cleanup_invalid_loops "$img_file"
     
     # 尝试从状态文件获取loop设备号
     

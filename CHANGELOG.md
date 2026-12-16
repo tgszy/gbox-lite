@@ -5,6 +5,85 @@
 
 ---
 
+## v0.1.19
+
+第二批：Emby 优化项的字段名、播放器补丁的幂等、去掉 eval，以及中危里会真出事的几条。
+
+### 三个「写了等于没写」
+
+**1. 第 6 项字段名不存在：`VacuumDatabaseOnShutdown` → `VacuumDatabaseOnStartup`**
+
+在真实 system.xml 里实测：`VacuumDatabaseOnShutdown` 一个字符都没有，真实字段是 `VacuumDatabaseOnStartup`（当前值 `false`）。Emby 只在**启动时** VACUUM，没有「关机整理」这回事。
+
+原来这条是永久性失效：读不到值 → 界面永远显示「未配置 → 移出」→ 勾选确认 → sed 找不到标签静默跳过 → 重启后还是「未配置」。从上线那天起就是死代码。
+
+同时 label 从「关机全量优化」改成「启动全量整理」，说明改为「Emby 只在启动时做 VACUUM，库越大启动越慢，重启后第一次播放要等」。
+
+**2. 第 4 项改错字段：`IsBehindProxy` → `ProxyHeaderMode`**
+
+`IsBehindProxy` 只影响 `RequireHttps` 的重定向判断，**不改客户端 IP**。真开关是 `ProxyHeaderMode`（枚举 `None` / `LanAddressesOnly` / `RemoteAddressesOnly` / `AllAddresses`），4.9 默认 `RemoteAddressesOnly`。
+
+同机反代时 socket IP 是 127.0.0.1，默认值会直接丢弃 `X-Forwarded-For` —— 所有外网客户端被认成同一个本地 IP，远程码率/并发策略误判，可能被限速或被迫转码。
+
+现在这项写 `ProxyHeaderMode=AllAddresses`，界面上按中文显示（全部地址 / 仅远程地址 / 仅局域网地址 / 不信任代理头）。
+
+**3. 字段不存在时只替换不插入**
+
+写入用的 sed 只能改已存在的标签，新装 system.xml 缺某个冷门字段时「写入成功」但值没变。现在标签不存在就插到 `</ServerConfiguration>` 前，插完回读校验一次。
+
+### 播放器补丁的两个坑
+
+**4. 重复执行会叠两层，备份还被污染**
+
+- 注入前不检查是否已注入 → 每跑一次就在 `</body>` 前多一个 `<script>`
+- 备份无条件 `cp` → 第二次把「已注入」的版本备份进去，之后再按 `r` 恢复出来的是打过补丁的版本，恢复功能形同虚设
+
+现在注入前 `grep -q externalPlayer.js` 判重，备份改 `[ -f bak ] || cp` 只做一次。
+
+顺带修了恢复分支的一个硬伤：`if [ -f "${INDEX_FILE}.bak" ]` 是在**宿主机**判断容器内的文件，永远为假 —— 恢复从来没走过备份分支，一直是 sed 删除注入行。改成 `docker exec ... [ -f ]`。
+
+**5. index.html 找到多个时后面必然失败**
+
+`find /system /app /opt -name index.html` 命中多条会输出多行，`INDEX_DIR=$(dirname ...)` 跟着变成多行，`docker cp` 一定失败。现在优先取 `dashboard-ui` 那份。
+
+### 去掉 eval
+
+**6. 两处重构容器都用 `eval "$run_cmd"` 拼字符串**
+
+挂载路径或环境变量里出现空格、引号、`$()` 时，轻则参数被拆坏（静默少挂载、少环境变量），重则后半句被当命令在宿主执行。现在全部改成数组 `cmd+=(-v "$source:$dest")` 后 `"${cmd[@]}"` 执行。
+
+实测含空格路径 `/vol6/video with space:/strm` 完整保留，参数逐项分离。
+
+另外发现无 jq 分支的读取是覆盖赋值（`mounts="$line"`），一个容器有多个挂载/环境变量时只留下最后一个——改成数组追加。
+
+### 中危里会真出事的几条
+
+| 编号 | 问题 | 后果 |
+|---|---|---|
+| M19 | `cleanup_invalid_loops` 在 `smart_bind_loop_device` 里无参调用 | 保护列表为空，`.loop` 状态文件一丢，正在播放的 img 会被 `umount -l` + `losetup -d` 摘掉 |
+| M18 | `echo ... \| while` 里累加 `cleaned_count` | 子 shell 里累加，父 shell 恒为 0，清理成功也报「未发现无效 loop」 |
+| M1 | 容器列表用 `"$name $dir"` 拼接再 `awk` 切回 | 配置目录含空格被截断，截断值会一路传到 `rm -rf` 和 `docker -v` |
+| M5 | `cd "${GBOX_TMP}/data"` 不判结果就 `rm -rf data/*` | 进不去目录时在错误位置删文件 |
+| M14 | `[ "${img_select}" -gt 0 ]` 直接比较 | 非数字输入报错，EOF 时死循环 |
+| M21 | `read` 不判 EOF | 无 tty / cron 下 `clear`+`printf` 高速刷屏，CPU 打满 |
+| M13 | `mount \| grep $media_dir && umount $media_dir` 未加引号 | 路径含空格时卸载到别的挂载点 |
+| M2 | `[ ! -d "$host_path" ]` | 拒绝合法单文件挂载，并丢弃全部自定义挂载 |
+| M4 | jq 中间文件写在当前目录 | 只读目录下静默失败并误报「拉取失败」 |
+| M15 | `local auto_images=($(...))` | 未加引号按空格拆分路径，同时吞掉函数返回码 |
+| M6 | `get_config_path >/dev/null 2>&1` | 把交互提示一起吞掉，用户面对「卡住」 |
+
+另外把「Emby 建议优化」改完后的等待从 `sleep 5` 换成端口轮询：原来只等 `system.xml` 存在（它本来就在，等于没等），大库 Emby 要 30~90 秒才响应 HTTP，用户此刻点播放会以为「还是很慢」。现在最多等 120 秒，超时会明确告知。
+
+### 顺手清的
+
+`Cyan` 颜色变量从来没定义过（两处提示会打出空串）；`auto_images_count` 未定义，提示显示「请输入 0-」。都是显示层的小洞。
+
+### 没动的
+
+低危里还有十来条（BSD 的 `sed` 不支持 `\x` BOM 处理、加速站探测只看 HTTP 码不看内容、并发 `install.sh` 落点冲突等），留到 v0.1.20。
+
+---
+
 ## v0.1.18
 
 外部审计把仓库过了一遍（12 高危 / 21 中危 / 15 低危，另确认 19 条误报）。这一版只修「不改就会毁东西」和「改了等于没改」的那批，不动任何交互流程。
