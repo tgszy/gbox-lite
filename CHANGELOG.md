@@ -274,6 +274,17 @@ curl -s -o /dev/null -w '%{http_code}' \
 
 验证：新判据在 NAS 上对 5 个源全过（1panel.live 3.40s / adysec.com 4.19s / imgdb.de 4.06s / 1ms.run 0.95s / daocloud 1.32s）。同一轮里旧判据也碰巧全过了——`adysec` / `imgdb.de` 的 `/v2/` 这次回了 200，说明那次 000 是瞬时超时，**只探 `/v2/` 本来就不稳**，这反而印证了换判据的必要性。
 
+### 顺手复查了一遍「判死的那些源」
+
+新列表定下来之后，用同一套新判据把之前判死的 15 个源又跑了一遍，顺便验一下判据本身靠不靠谱：
+
+- **13 个确实仍死**：`fresno.xyz`、`dockerhub.anzu.vip`、`docker.xuanyuan.me`、`dockerpull.org`、`docker.1panel.dev`、`docker.hpcloud.cloud`、`hub.fast360.xyz`、`docker.chenby.cn`、`docker.rainbond.cc`、`docker.udayun.com`、`docker.nju.edu.cn`（403）、`dockerpull.com`、`hub.rat.dev`（仍是 302）
+- **2 个这次回了 401**：`docker.1panel.top`、`docker.amingg.com`（之前测是 `000` 超时）。看着像漏网，于是直接 `docker pull` 这两个源的 `hello-world` 做了真拉取验证——两个都在 5.6~13.4 秒后失败，报的是 `toomanyrequests: You have reached your unauthenticated pull rate limit`，也就是 **Docker Hub 免费层的未认证限流**，不是源本身坏。
+
+结论：这两个的性质和 `docker.1ms.run` 一样——**能连上、要 token、上游常限流**，属于「半活」，没加进列表（列表里已经有 5 个，`1panel.live` 是唯一验证过能拉 405 MB 的）。
+
+顺带说明一个方法论：**清单探测能证明「站是活的」，不能证明「真能拉下来」**。所以脚本里的二关 `docker pull hello-world` 不能省——`1panel.top` 和 `amingg.com` 就是清单 401 通过、真拉才暴露出限流的例子。
+
 > 注意：这一版只改了脚本里的源列表。NAS 上已有的 `daemon.json`（`registry-mirrors` 仍是 `1ms.run` / `hub.rat.dev` / `fresno.xyz` / `adysec.com` / `anzu.vip`）和 `/data/docker_mirrors.txt`（仍是前两个）要跑一次脚本或手工改才会跟上。
 
 ### 验证
