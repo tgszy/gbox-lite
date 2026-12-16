@@ -43,6 +43,6 @@ echo "校验："
 tar tzf "$OUT" | head -20
 echo
 echo "发布步骤："
-echo "  1. 确认 install.sh 第 24 行 GH_OWNER 指向你的 GitHub 账号（当前 tgszy）"
+echo "  1. 确认 install.sh 顶部的 GH_OWNER / GH_REPO / GH_BRANCH 指向你的 GitHub 账号（当前 tgszy/gbox-lite）"
 echo "  2. git add . && git commit -m 'release v${VERSION}' && git push"
 echo "  3. 在 GitHub Release 里上传 $OUT"

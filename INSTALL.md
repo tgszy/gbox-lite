@@ -34,7 +34,7 @@ bash -c "$(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/tgszy
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/tgszy/gbox-lite/main/install.sh)"
 ```
 
-仓库地址配在 `install.sh` 第 24–26 行，当前已是 `tgszy/gbox-lite`，直接可用：
+仓库地址配在 `install.sh` 顶部的 `GH_OWNER` / `GH_REPO` / `GH_BRANCH` 三行（v0.1.20 位于第 46–48 行），当前已是 `tgszy/gbox-lite`，直接可用：
 
 ```bash
 GH_OWNER="${GH_OWNER:-tgszy}"          # ← fork 到别的账号时改这行

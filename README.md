@@ -146,7 +146,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/tgszy/gbox-lite/main/ins
 
 能直连 GitHub 和 Docker Hub 时这条更干净，脚本检测到两项都通就会跳过全部加速配置。
 
-> 仓库地址在 `install.sh` 第 30–32 行（`GH_OWNER` / `GH_REPO` / `GH_BRANCH`），当前指向 `tgszy/gbox-lite`。fork 到别的账号改这三行即可。
+> 仓库地址在 `install.sh` 顶部的 `GH_OWNER` / `GH_REPO` / `GH_BRANCH` 三行（v0.1.20 位于第 46–48 行），当前指向 `tgszy/gbox-lite`。fork 到别的账号改这三行即可。
 
 ### 运行起来会看到什么
 
