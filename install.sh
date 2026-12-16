@@ -305,12 +305,15 @@ net_check() {
 # ————————————————————————————————————————————————————————————————————————————
 # v0.1.12：精简为用户实测可用的 5 个（原来 10 个里一半已失效，白等测速）
 DOCKER_MIRRORS=(
-    "docker.1ms.run"
-    "hub.rat.dev"
-    "fresno.xyz"
-    "docker.adysec.com"
-    "dockerhub.anzu.vip"
+    "docker.1panel.live"     # 实测 200/1609B，直出 OCI index
+    "docker.adysec.com"      # 实测 200/1609B，但 /v2/ 会超时
+    "docker.imgdb.de"        # 实测 200/975B，同上
+    "docker.1ms.run"         # 401，走 token 认证；上游常限流
+    "docker.m.daocloud.io"   # 401，走 token 认证
 )
+# 判活用的 Accept 头：一次声明 docker v2 / OCI index / manifest list 三种类型，
+# 免得源按默认类型回 404 被误判（v0.1.20）
+DOCKER_MIRROR_ACCEPT="application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json"
 
 # 找现有的 G-Box / alist 配置目录（与原版 get_config_path 的默认值保持一致）
 detect_config_dir() {
@@ -354,14 +357,16 @@ setup_docker_mirrors() {
         (
             local out code t
             out=$(curl -s -o /dev/null -w '%{http_code}|%{time_total}' \
-                --head --connect-timeout 4 --max-time 8 \
-                "https://${m}/v2/" 2>/dev/null) || exit 1
+                -H "Accept: ${DOCKER_MIRROR_ACCEPT}" \
+                --connect-timeout 4 --max-time 10 \
+                "https://${m}/v2/library/hello-world/manifests/latest" 2>/dev/null) || exit 1
             code="${out%%|*}"
             t="${out##*|}"
             [ -z "$t" ] && exit 1
-            # Docker Registry 活着就会回 200/401/302/403；5xx 和 404 说明这站是坏的
+            # 200 直接给清单，401 要 token（docker 会自己走）——都算活；
+            # 302/403/404/000 都不可用，hub.rat.dev 就是 302 假活的典型
             case "$code" in
-                200|401|302|403) ;;
+                200|401) ;;
                 *) exit 1 ;;
             esac
             awk -v t="$t" 'BEGIN{ if (t+0 <= 0) exit 1 }' || exit 1

@@ -239,6 +239,43 @@ fi
 
 同时把 `_build_java_proxy_opts()` 的 `nonProxyHosts` 补上 `*.115cdn.net` —— `*.115.com` 盖不住 `cdnfhnfile.115cdn.net`，是两个域。
 
+### docker 镜像源：5 个里 3 个已死，判据本身也是错的
+
+`GBOX_DOCKER_MIRRORS` / `DOCKER_MIRRORS` 里那 5 个源是 v0.1.12 定的，之后没再复查。这次在 NAS 出口上把 21 个源实打实测了一遍，判据用「hello-world 的清单能不能拿到」：
+
+| 源 | `/v2/` | 清单 | 结论 |
+|---|---|---|---|
+| `docker.1panel.live` | 200 | 200 / 1609B | 可用，直出 OCI index |
+| `docker.adysec.com` | **000 超时** | 200 / 1609B | 可用，但 `/v2/` 探不出来 |
+| `docker.imgdb.de` | **000 超时** | 200 / 975B | 可用，同上 |
+| `docker.1ms.run` | 401 | 401 | 需 token，上游常 `toomanyrequests` |
+| `docker.m.daocloud.io` | 401 | 401 | 需 token |
+| `hub.rat.dev` | 302 | 302 | **假活**，跳到网页 |
+| `fresno.xyz` / `dockerpull.org` / `docker.hpcloud.cloud` 等 | 000 | — | 死 |
+
+原列表里的 `fresno.xyz`、`dockerhub.anzu.vip`（530）、`docker.xuanyuan.me`（403）已死；`hub.rat.dev` 的 302 是跳网页，写进 `daemon.json` 后 `docker pull` 会一直失败。
+
+**真正的问题在判据上**：原来探 `https://<源>/v2/`，认 `200|401|302|403`。这套判据同时犯了两个错——把 `/v2/` 超时的 `adysec` / `imgdb.de` 当坏站刷掉，又把 302 假活的 `hub.rat.dev` 留下。只换列表不改判据，等于没改。
+
+三处判据统一改成直接要清单：
+
+```bash
+curl -s -o /dev/null -w '%{http_code}' \
+  -H "Accept: ${GBOX_MIRROR_ACCEPT}" \
+  --connect-timeout 4 --max-time 10 \
+  "https://${源}/v2/library/hello-world/manifests/latest"
+```
+
+只认 `200`（直接给清单）和 `401`（要 token，docker 客户端自己会走完这套流程）。`302`（跳网页）、`403`、`404`、`000` 一律剔除。`Accept` 头一次声明 docker v2 / OCI index / manifest list 三种类型，免得源按默认类型回 404 被误判。
+
+涉及 `install.sh` 的 `DOCKER_MIRRORS` + `setup_docker_mirrors()`、`scripts/xy_ailg.sh` 的 `GBOX_DOCKER_MIRRORS` + `fix_docker()` + `choose_mirrors()`，两处常量要一起改（注释里已互相提醒）。
+
+二关验证没动，仍是 `docker pull hello-world`（`fix_docker` 用 `timeout 120`，`choose_mirrors` 凑够 2 个即停）——清单能拿到不代表真能拉下来，这一层不能省。
+
+验证：新判据在 NAS 上对 5 个源全过（1panel.live 3.40s / adysec.com 4.19s / imgdb.de 4.06s / 1ms.run 0.95s / daocloud 1.32s）。同一轮里旧判据也碰巧全过了——`adysec` / `imgdb.de` 的 `/v2/` 这次回了 200，说明那次 000 是瞬时超时，**只探 `/v2/` 本来就不稳**，这反而印证了换判据的必要性。
+
+> 注意：这一版只改了脚本里的源列表。NAS 上已有的 `daemon.json`（`registry-mirrors` 仍是 `1ms.run` / `hub.rat.dev` / `fresno.xyz` / `adysec.com` / `anzu.vip`）和 `/data/docker_mirrors.txt`（仍是前两个）要跑一次脚本或手工改才会跟上。
+
 ### 验证
 
 `bash -n` 四个脚本全过、`py_compile` 通过、5 个脚本的 `# EOF:` 标记仍在（新版安装器的校验依赖它）。每条都有对应用例：
@@ -259,7 +296,7 @@ fi
 - **L16**：`20s` / ` 30 ` / `-5` / 未设 四种输入；`_ask_bool` 六种当前值类型
 - **`no_proxy` 补丁**：真机跑过替换 → restart → 读 `alist` 进程 `/proc/<pid>/environ` 确认 `no_proxy=*.aliyundrive.com,*.115.com,*.115cdn.net`；幂等分支、找不到 `no_proxy` 行时的降级分支各自验证
 
-脚本合计 6 个文件、10266 行、约 427 KB。
+脚本合计 6 个文件、10283 行、约 428 KB。
 
 ---
 
@@ -338,7 +375,7 @@ fi
 
 ### 没动的
 
-低危里还有十来条（BSD 的 `sed` 不支持 `\x` BOM 处理、加速站探测只看 HTTP 码不看内容、并发 `install.sh` 落点冲突等），留到 v0.1.20。
+低危里还有几条属于「不干净但不出事」的（BSD 的 `sed` 不支持 `\x` BOM 处理、GitHub 加速站探测只看 HTTP 码不看内容、并发 `install.sh` 落点冲突等），不影响功能，暂时留着。
 
 ---
 

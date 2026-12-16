@@ -26,12 +26,15 @@ AILG_BASE="${AILG_BASE:-https://ailg.ggbond.org}"
 # 其中一半已经失效，测速白等、写进 daemon.json 还会把 docker pull 全拖死。
 # 改这里时记得同步 install.sh 的 DOCKER_MIRRORS。
 GBOX_DOCKER_MIRRORS=(
-    "docker.1ms.run"
-    "hub.rat.dev"
-    "fresno.xyz"
-    "docker.adysec.com"
-    "dockerhub.anzu.vip"
+    "docker.1panel.live"     # 实测 200/1609B，直出 OCI index
+    "docker.adysec.com"      # 实测 200/1609B，但 /v2/ 会超时
+    "docker.imgdb.de"        # 实测 200/975B，同上
+    "docker.1ms.run"         # 401，走 token 认证；上游常限流
+    "docker.m.daocloud.io"   # 401，走 token 认证
 )
+# 判活用的 Accept 头：一次声明 docker v2 / OCI index / manifest list 三种类型，
+# 免得源按默认类型回 404 被误判（v0.1.20）
+GBOX_MIRROR_ACCEPT="application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json"
 # =================================================
 # =====================================================================
 # ===== fork patch 002: 本机/局域网地址一律绕过代理 =====
@@ -2266,11 +2269,17 @@ fix_docker() {
     REGISTRY_URLS=()
     local _rm _probe
     for _rm in "${GBOX_DOCKER_MIRRORS[@]}"; do
-        _probe=$(curl -s -o /dev/null -w '%{http_code}' --head \
-            --connect-timeout 4 --max-time 8 "https://${_rm}/v2/" 2>/dev/null)
-        # Docker Registry 活着就会回 200/401/302/403；5xx、404、000 都算坏站
+        # 判据 v0.1.20 换过：原来探 /v2/，但实测有两个能用的源 /v2/ 直接超时
+        # （docker.adysec.com、docker.imgdb.de），而 hub.rat.dev 回 302 假活。
+        # 改成直接要 hello-world 的清单——这才是拉镜像真正走的那一步。
+        _probe=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Accept: ${GBOX_MIRROR_ACCEPT}" \
+            --connect-timeout 4 --max-time 10 \
+            "https://${_rm}/v2/library/hello-world/manifests/latest" 2>/dev/null)
+        # 200 = 直接给清单；401 = 要 token，docker 客户端自己会走完这套流程；
+        # 其余（302 跳网页 / 403 / 404 / 000）都不是能用的 registry
         case "$_probe" in
-            200|401|302|403)
+            200|401)
                 REGISTRY_URLS+=("https://${_rm}")
                 echo -e "  \033[1;32m✓\033[0m ${_rm}（HTTP ${_probe}）"
                 ;;
@@ -3138,13 +3147,16 @@ choose_mirrors() {
         (
             local out code t
             out=$(curl -s -o /dev/null -w '%{http_code}|%{time_total}' \
-                --connect-timeout 4 --max-time 8 "https://${m}/v2/" 2>/dev/null) || exit 1
+                -H "Accept: ${GBOX_MIRROR_ACCEPT}" \
+                --connect-timeout 4 --max-time 10 \
+                "https://${m}/v2/library/hello-world/manifests/latest" 2>/dev/null) || exit 1
             code="${out%%|*}"
             t="${out##*|}"
             [ -z "$t" ] && exit 1
-            # Docker Registry 活着只会回 200/401/302/403；5xx、404 说明这站是坏的
+            # 200 直接给清单，401 要 token（docker 会自己走）——都算活；
+            # 302/403/404/000 都不可用，hub.rat.dev 就是 302 假活的典型
             case "$code" in
-                200|401|302|403) ;;
+                200|401) ;;
                 *) exit 1 ;;
             esac
             awk -v t="$t" 'BEGIN{ if (t+0 <= 0) exit 1 }' || exit 1

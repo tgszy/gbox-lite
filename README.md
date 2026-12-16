@@ -81,7 +81,8 @@
 | **`GBOX_API_TIMEOUT` 写错就崩栈** | `int(os.environ[...])` 遇 `20s` 直接 ValueError；`_ask_bool` 也不认 JSON 真布尔 | 加 `_env_int()` 兜底；`_ask_bool` 支持 bool/str/数字 |
 | **未入选加速源留下垃圾镜像** | 验证用 `hello-world`，只在「选中」分支 `docker rmi`，没选中的留着 | 验证结束统一清所有候选 |
 | **按 b 返回还要再看 5 秒倒计时** | 提示写着「按 b 返回」，按完却弹「按任意键返回（5 秒后自动返回）」——取消分支也 `return 0`，被当成执行成功 | 新增 `GBOX_CANCEL_SIGNAL=90`，b / q / EOF 共 12 处改为静默返回，外层直接回上级菜单 |
-| **`docker pull` 无限挂住** | `skip_choose_mirror=Y` 让 `docker_pull()` 走裸 `docker pull`，加速权落到 daemon 的 `registry-mirrors`——那份列表是 `fix_docker()` 全量写进去的 5 个源、没测活、含 2 个失效站；裸拉又无超时，Go 客户端撞上「只建连不回包」的站就永久等 | `docker_pull()` 取消裸拉，一律拼镜像站前缀 + `timeout 300`；`fix_docker()` 落盘前 `curl /v2/` 测活只写能连上的；`hello-world` 自检加 `timeout 120`，让回滚能真正执行 |
+| **`docker pull` 无限挂住** | `skip_choose_mirror=Y` 让 `docker_pull()` 走裸 `docker pull`，加速权落到 daemon 的 `registry-mirrors`——那份列表是 `fix_docker()` 全量写进去的 5 个源、没测活、含 2 个失效站；裸拉又无超时，Go 客户端撞上「只建连不回包」的站就永久等 | `docker_pull()` 取消裸拉，一律拼镜像站前缀 + `timeout 300`；`fix_docker()` 落盘前先测活、只写能用的；`hello-world` 自检加 `timeout 120`，让回滚能真正执行 |
+| **docker 镜像源 5 个里 3 个已死，判据本身也错** | 列表还是 v0.1.12 定的：`fresno.xyz`、`dockerhub.anzu.vip`（530）已死，`hub.rat.dev` 是 302 假活（跳网页）。判据探 `/v2/` 认 `200\|401\|302\|403`，同时犯两个错——把 `/v2/` 超时但清单正常的 `adysec` / `imgdb.de` 刷掉，把假活的 `hub.rat.dev` 留下 | 换成 21 个源实测出来的 5 个（`1panel.live` / `adysec` / `imgdb.de` / `1ms.run` / `daocloud`）；三处判据改为直接请求 `hello-world` 的清单（带三种 `Accept`），只认 `200`（直出清单）和 `401`（要 token），`302`/`403`/`404`/`000` 全剔除 |
 | **115 取链全程走代理** | `entrypoint.sh` 里 `no_proxy="*.aliyundrive.com"` 是裸赋值，`-e no_proxy=` 传参会被盖掉；115 的 API 与 CDN 全部被丢给 HTTP_PROXY，实测 CDN 直连 3.3~3.6 MB/s、走代理只剩 1.0~1.5 MB/s | 新增 `patch_entrypoint_noproxy()`：幂等判断、找不到该行只 WARN、改完 restart 生效、整份备份到 `$config_dir/entrypoint.sh.fixed`；首次取链 9.9~13.0 s → 4.8~8.0 s；`nonProxyHosts` 同时补 `*.115cdn.net` |
 
 同时清掉一批死代码/残留：`entrypoint_mount`、`host_ip`、`st_alist`、`img_tag` 四个死变量；扩容流程的调试 `echo`；不可达的 `local_config_size=""` 分支；`sed` 的 GNU 专属 BOM 写法改 `od` + `tail`（BSD/macOS 也能用）；下载落点改进程私有子目录（同时装两份不再互相截断）；cron 正则放开 `@daily`/`MON`/`JAN`；`probe_github` 的失实注释改正。
@@ -90,7 +91,7 @@ Emby 方面还收紧了两处判定：**4.10 已经移除的字段会被自动�
 
 另有两条防御性的：**tmpfs 挂载在容器重建时会凭空消失**（tmpfs 没有 `Source`，被 `[ -n "$source" ]` 跳过，已补 `--tmpfs` 分支）；**13 处未加引号的路径**（`> $config_dir/xxx.txt`、`-v $target_dir:/image` 这类，路径含空格会被拆成多参数，已加引号；`ailg_mount_params` 两个拼串变量需换数组，未做）。
 
-脚本合计 6 个文件、10266 行、约 427 KB。
+脚本合计 6 个文件、10283 行、约 428 KB。
 
 ---
 
@@ -224,7 +225,7 @@ cookie 走 stdin 传入，不会出现在 `ps` 的进程命令行里。唯一躲
 gbox-lite/
 ├── install.sh              # 一键入口：网络检测 → 选加速站 → 并行下载 → 配镜像源 → 执行主脚本
 ├── scripts/
-│   ├── xy_ailg.sh          # 主脚本：菜单、安装编排、周边功能（4820 行）
+│   ├── xy_ailg.sh          # 主脚本：菜单、安装编排、周边功能（4832 行）
 │   ├── xy_utils.sh         # 工具库：环境检测、镜像加速、loop、代理（3098 行）
 │   ├── xy_sync.sh          # 小雅 Emby 数据同步（610 行）
 │   ├── share_resources.sh  # 小雅资源清单（239 行，收进仓库避免每次联网）
@@ -269,7 +270,7 @@ bash -c "$(curl -fsSL https://your-mirror.example.com/install.sh)"
 
 **1. 本仓库不含任何镜像或资源**
 
-只包含 5 个 shell 脚本 + 1 个 Python 工具（约 427 KB）。所有 Emby 镜像（完整版约 115 GB）、配置镜像、元数据都从 `AILG_BASE` 指向的上游服务器拉取。上游是作者自费维护的服务器，**公开分发前请务必换成你自己的源**，否则会给原作者带来带宽压力。
+只包含 5 个 shell 脚本 + 1 个 Python 工具（约 428 KB）。所有 Emby 镜像（完整版约 115 GB）、配置镜像、元数据都从 `AILG_BASE` 指向的上游服务器拉取。上游是作者自费维护的服务器，**公开分发前请务必换成你自己的源**，否则会给原作者带来带宽压力。
 
 **2. 上游会变，脚本可能失配**
 
