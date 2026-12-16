@@ -305,12 +305,14 @@ net_check() {
 # ————————————————————————————————————————————————————————————————————————————
 # v0.1.12：精简为用户实测可用的 5 个（原来 10 个里一半已失效，白等测速）
 DOCKER_MIRRORS=(
-    "docker.1panel.live"     # 实测 200/1609B，直出 OCI index
-    "docker.adysec.com"      # 实测 200/1609B，但 /v2/ 会超时
-    "docker.imgdb.de"        # 实测 200/975B，同上
-    "docker.1ms.run"         # 401，走 token 认证；上游常限流
+    # 顺序按「失败越快越靠前」排，慢站排中间会让前面全挂时白等十几秒
+    "docker.1panel.live"     # 200/1609B，直出 OCI index；唯一拉完过 405MB 的
+    "docker.adysec.com"      # 200/1609B，但 /v2/ 会超时（所以判据才改成探清单）
+    "docker.1ms.run"         # 401，走 token 认证；上游常 toomanyrequests
     "docker.m.daocloud.io"   # 401，走 token 认证
 )
+# 已移除 docker.imgdb.de：清单探测时好时坏（000/15s、000/6s、200/7s），
+# 失败代价最大，收益不优于前两个（v0.1.20）
 # 判活用的 Accept 头：一次声明 docker v2 / OCI index / manifest list 三种类型，
 # 免得源按默认类型回 404 被误判（v0.1.20）
 DOCKER_MIRROR_ACCEPT="application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json"

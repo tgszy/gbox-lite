@@ -26,12 +26,15 @@ AILG_BASE="${AILG_BASE:-https://ailg.ggbond.org}"
 # 其中一半已经失效，测速白等、写进 daemon.json 还会把 docker pull 全拖死。
 # 改这里时记得同步 install.sh 的 DOCKER_MIRRORS。
 GBOX_DOCKER_MIRRORS=(
-    "docker.1panel.live"     # 实测 200/1609B，直出 OCI index
-    "docker.adysec.com"      # 实测 200/1609B，但 /v2/ 会超时
-    "docker.imgdb.de"        # 实测 200/975B，同上
-    "docker.1ms.run"         # 401，走 token 认证；上游常限流
+    # 顺序按「失败越快越靠前」排：daemon 和 docker_pull 都是一条条往下试，
+    # 慢站排在中间，前面全挂时就要白等十几秒才轮到下一个。
+    "docker.1panel.live"     # 200/1609B，直出 OCI index；唯一拉完过 405MB 的
+    "docker.adysec.com"      # 200/1609B，但 /v2/ 会超时（所以判据才改成探清单）
+    "docker.1ms.run"         # 401，走 token 认证；上游常 toomanyrequests
     "docker.m.daocloud.io"   # 401，走 token 认证
 )
+# 已移除 docker.imgdb.de：清单探测时好时坏（连测三次 000/15s、000/6s、200/7s），
+# 失败的代价是所有源里最大的，收益又不比前两个强，不值得占一个位置（v0.1.20）
 # 判活用的 Accept 头：一次声明 docker v2 / OCI index / manifest list 三种类型，
 # 免得源按默认类型回 404 被误判（v0.1.20）
 GBOX_MIRROR_ACCEPT="application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json"

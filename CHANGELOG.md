@@ -247,7 +247,7 @@ fi
 |---|---|---|---|
 | `docker.1panel.live` | 200 | 200 / 1609B | 可用，直出 OCI index |
 | `docker.adysec.com` | **000 超时** | 200 / 1609B | 可用，但 `/v2/` 探不出来 |
-| `docker.imgdb.de` | **000 超时** | 200 / 975B | 可用，同上 |
+| `docker.imgdb.de` | **000 超时** | 200 / 975B | 时好时坏，最终移除（见下） |
 | `docker.1ms.run` | 401 | 401 | 需 token，上游常 `toomanyrequests` |
 | `docker.m.daocloud.io` | 401 | 401 | 需 token |
 | `hub.rat.dev` | 302 | 302 | **假活**，跳到网页 |
@@ -273,6 +273,33 @@ curl -s -o /dev/null -w '%{http_code}' \
 二关验证没动，仍是 `docker pull hello-world`（`fix_docker` 用 `timeout 120`，`choose_mirrors` 凑够 2 个即停）——清单能拿到不代表真能拉下来，这一层不能省。
 
 验证：新判据在 NAS 上对 5 个源全过（1panel.live 3.40s / adysec.com 4.19s / imgdb.de 4.06s / 1ms.run 0.95s / daocloud 1.32s）。同一轮里旧判据也碰巧全过了——`adysec` / `imgdb.de` 的 `/v2/` 这次回了 200，说明那次 000 是瞬时超时，**只探 `/v2/` 本来就不稳**，这反而印证了换判据的必要性。
+
+### 定了顺序，并删掉 `docker.imgdb.de`
+
+列表不只是「哪些源」，还有**顺序**。daemon 和 `docker_pull()` 都是一条条往下试，所以失败一次的代价很重要：
+
+| 源 | 建连 | 失败耗时 |
+|---|---|---|
+| `docker.1panel.live` | 0.21s | — |
+| `docker.adysec.com` | 0.50s | — |
+| `docker.m.daocloud.io` | 0.04s | 0.1s 级 |
+| `docker.1ms.run` | 0.19s | 0.4s 级 |
+| `docker.imgdb.de` | 建连就失败 | **6~15s** |
+
+`imgdb.de` 连测三次是 `000/15.0s`、`000/6.0s`、`200/7.1s`——不是死站，是慢站加经常建连失败。原来的顺序把它放在第 3 位，等于把最贵的那个失败点摆在最前面三分之一：前面两个一旦挂掉，用户要白等 6~15 秒才轮到下一个。
+
+最终列表（4 个，按「失败越快越靠前」）：
+
+```
+docker.1panel.live
+docker.adysec.com
+docker.1ms.run
+docker.m.daocloud.io
+```
+
+`imgdb.de` 直接删掉：它的成功率不比前两个强，失败代价却是最大的，留着只会在最坏情况下多拖十几秒。
+
+另外记一个环境事实：**飞牛 NAS 会自己接管 `/etc/docker/daemon.json`**。实测写入后 15 秒，系统会在 `registry-mirrors` 末尾追加 `docker.fnnas.com` 和 `registry.hub.docker.com`（只追加、不清空，`data-root`/`live-restore` 都保留，我们写的顺序也保持在前面）。也就是说这个文件是「脚本写前 N 条 + 系统补后 2 条」的共存状态，不是独占。系统升级时仍有被整体覆盖的可能。
 
 ### 顺手复查了一遍「判死的那些源」
 
@@ -307,7 +334,7 @@ curl -s -o /dev/null -w '%{http_code}' \
 - **L16**：`20s` / ` 30 ` / `-5` / 未设 四种输入；`_ask_bool` 六种当前值类型
 - **`no_proxy` 补丁**：真机跑过替换 → restart → 读 `alist` 进程 `/proc/<pid>/environ` 确认 `no_proxy=*.aliyundrive.com,*.115.com,*.115cdn.net`；幂等分支、找不到 `no_proxy` 行时的降级分支各自验证
 
-脚本合计 6 个文件、10283 行、约 428 KB。
+脚本合计 6 个文件、10288 行、约 428 KB。
 
 ---
 
