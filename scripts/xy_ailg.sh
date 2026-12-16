@@ -2734,6 +2734,7 @@ function user_gbox() {
     # 镜像的 entrypoint 只放行阿里云盘，115 的 API/CDN 会被丢给代理，
     # 装完立刻补上并重启（v0.1.20）
     patch_entrypoint_noproxy g-box
+    deploy_update_url_fixed g-box
 
     if command -v ip &> /dev/null; then
         localip=$(ip route get 223.5.5.5 2>/dev/null | grep -oE 'src [0-9.]+' | grep -oE '[0-9.]+' | head -1)
@@ -3036,6 +3037,111 @@ patch_entrypoint_noproxy() {   # $1=容器名（默认 g-box）
         return 1
     fi
     return 0
+}
+
+# 容器内的 nginx 模板注入脚本被上游写死成 http.d.okvX.zip，模板包一换版本号
+# 就静默失效（表现是"面板填了外网地址但不生效"，且没有任何报错）。
+# 这里下发一份加固版：自动取版本号最大的模板包、每步失败非零退出、reload 前先 nginx -t。
+# 原来靠手工跑 restore_update_url.sh 维持，v0.1.20 起容器重建后自动重投。
+deploy_update_url_fixed() {   # $1=容器名（默认 g-box）
+    local c="${1:-g-box}"
+    local src want got
+
+    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$c"; then
+        WARN "容器 ${c} 未运行，跳过 update_url 加固"
+        return 1
+    fi
+
+    src="${GBOX_TMP:-/tmp}/update_url.hardened.sh"
+    cat > "$src" <<'GBOX_UPDATE_URL_EOF'
+#!/bin/bash
+# nginx 模板注入脚本（gbox-lite 加固版）
+# 相对 ailg 原版的改动：
+#   1. 不再硬编码 okvX，自动选取 /var/lib 下版本号最大的 http.d.okv*.zip
+#   2. 每一步失败即退出非零，不再静默"成功"
+#   3. reload 前先 nginx -t 校验，模板坏了不会把 nginx 带崩
+
+set -u
+
+ZIP=$(ls -1 /var/lib/http.d.okv*.zip 2>/dev/null | sort -V | tail -n 1)
+if [ -z "$ZIP" ]; then
+    echo "[update_url] ERROR: 未找到 /var/lib/http.d.okv*.zip" >&2
+    exit 11
+fi
+echo "[update_url] 使用模板包: $ZIP"
+
+rm -rf /var/lib/temp
+mkdir -p /var/lib/temp || exit 12
+cd /var/lib/temp || exit 12
+
+if ! unzip -oq "$ZIP"; then
+    echo "[update_url] ERROR: 解压失败 $ZIP" >&2
+    cd / && rm -rf /var/lib/temp
+    exit 13
+fi
+
+for f in externalUrl.js config/constant-mount.js; do
+    if [ ! -f "/var/lib/temp/$f" ]; then
+        echo "[update_url] ERROR: 模板缺少 $f" >&2
+        cd / && rm -rf /var/lib/temp
+        exit 14
+    fi
+done
+
+if [ -s /data/embyurl.txt ]; then
+    embyurl=$(head -n1 /data/embyurl.txt)
+    sed -i "s#_userEmbyUrl#$embyurl#g" /var/lib/temp/externalUrl.js
+else
+    sed -i "s#_userEmbyUrl##g" /var/lib/temp/externalUrl.js
+fi
+
+if [ -s /data/jellyfinurl.txt ]; then
+    jellyfinurl=$(head -n1 /data/jellyfinurl.txt)
+    sed -i "s#_userJellyfinUrl#$jellyfinurl#g" /var/lib/temp/externalUrl.js
+else
+    sed -i "s#_userJellyfinUrl##g" /var/lib/temp/externalUrl.js
+fi
+
+if [ -s /data/alisturl.txt ]; then
+    alisturl=$(head -n1 /data/alisturl.txt)
+    sed -i "s#_alistUrl#$alisturl#g" /var/lib/temp/externalUrl.js
+    sed -i "s#_alistUrl#$alisturl#g" /var/lib/temp/config/constant-mount.js
+fi
+
+cp -f /var/lib/temp/externalUrl.js /etc/nginx/http.d/externalUrl.js || exit 15
+cp -f /var/lib/temp/config/constant-mount.js /etc/nginx/http.d/config/constant-mount.js || exit 16
+
+cd / && rm -rf /var/lib/temp
+
+if ! nginx -t 2>/dev/null; then
+    echo "[update_url] ERROR: nginx -t 校验失败，未执行 reload" >&2
+    exit 17
+fi
+
+nginx -s reload || exit 18
+echo "[update_url] OK"
+GBOX_UPDATE_URL_EOF
+
+    if [ ! -s "$src" ]; then
+        WARN "update_url 加固版写入失败，跳过"
+        return 1
+    fi
+
+    want=$(md5sum "$src" 2>/dev/null | awk '{print $1}')
+    got=$(docker exec "$c" md5sum /usr/bin/update_url.sh 2>/dev/null | awk '{print $1}')
+    if [ -n "$want" ] && [ "$want" = "$got" ]; then
+        INFO "update_url.sh 已是加固版，无需部署"
+        return 0
+    fi
+
+    if docker cp "$src" "$c:/usr/bin/update_url.sh" >/dev/null 2>&1 \
+        && docker exec "$c" chmod 755 /usr/bin/update_url.sh >/dev/null 2>&1; then
+        INFO "已部署 update_url.sh 加固版（模板包自动选版本、失败非零、reload 前校验）"
+        return 0
+    fi
+
+    WARN "update_url.sh 加固版部署失败，容器继续用上游原版（不影响主流程）"
+    return 1
 }
 
 # 校验代理是否"真的能翻"。
@@ -3497,6 +3603,7 @@ temp_gbox() {
     [ $? -eq 0 ] && INFO "G-Box容器用临时镜像成功安装/更新，但下次重启仍会更新标准版镜像，可关闭重启自动更新功能，确认网络可正常更新后再打开！" || ERROR "G-Box容器安装/更新失败，程序退出！"
 
     patch_entrypoint_noproxy "${docker_name}"
+    deploy_update_url_fixed "${docker_name}"
 }
 
 function temp_lgkp() {

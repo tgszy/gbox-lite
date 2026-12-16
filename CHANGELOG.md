@@ -331,6 +331,20 @@ docker.m.daocloud.io
 
 **同时确认一个容易被误解的点**：把 `stream` 请求直接打到 `6908`（Emby 本体）会稳定返回 `500` + 18 字节 `ServiceUnavailable`。原因是 Emby 无法把 `http://` 形态的 MediaSource 当本地文件往外流式输出，必须由前面的 Emby2Alist 接手，把它翻成 302 丢给 CDN。所以客户端填的服务器地址必须是 **2345**，6908 只当后端用。主菜单第 9 项「屏蔽 Emby 6908 端口」就是为了不让客户端自动发现跳过去——不屏蔽的话播放会莫名其妙地坏掉，而日志里只有一句 `ServiceUnavailable`。
 
+### update_url.sh 的加固，原本只活在这一台 NAS 上
+
+`/usr/bin/update_url.sh` 是容器里负责 nginx 模板注入的脚本（4567 面板点「更新外网地址」最后跑的就是它）。上游版本三个地方会静默失败：
+
+- 模板包路径写死 `/var/lib/http.d.okvX.zip`，上游一换版本号就对不上，而且是静默的
+- 解压、拷贝失败都不 `exit`，脚本照样往下走
+- `nginx -s reload` 前不校验，模板坏了直接把 nginx 带崩
+
+这台 NAS 早就换成加固版了（`md5 3e7559e7…`），但**加固版从来没进仓库**——`xy_ailg.sh` 和 `install.sh` 里 `update_url` 出现 0 次，`okv`、`externalUrl.js` 也是 0 次。后果是：换一台机器装、或者这台重装，跑的都是上游原版，那三个坑原样复现。配套的 `restore_update_url.sh` 又是个手工步骤，容器一重建就得记得跑一次，忘了就回退成原版。
+
+v0.1.20 起收进 `xy_ailg.sh`：新增 `deploy_update_url_fixed()`，用 quoted heredoc 内嵌加固版全文，`docker cp` 到容器 `/usr/bin/update_url.sh` 后 `chmod 755`。主安装流程与临时镜像安装两条路径都在 `patch_entrypoint_noproxy` 之后调用，容器重建后自动重投；幂等靠 md5 比对，一致就跳过。宿主侧原来那份 `update_url.sh.fixed` / `restore_update_url.sh` 至此不再需要。
+
+> 验证：内嵌内容抽出后 `bash -n` 通过，且与线上 `/usr/bin/update_url.sh` 逐字节一致（`md5 3e7559e77ff35c5b3eb6cb0599008839`，只有 heredoc 强制的末尾换行差异，`2041` 对 `2040` 字节）。
+
 ### 验证
 
 `bash -n` 四个脚本全过、`py_compile` 通过、5 个脚本的 `# EOF:` 标记仍在（新版安装器的校验依赖它）。每条都有对应用例：
@@ -351,7 +365,7 @@ docker.m.daocloud.io
 - **L16**：`20s` / ` 30 ` / `-5` / 未设 四种输入；`_ask_bool` 六种当前值类型
 - **`no_proxy` 补丁**：真机跑过替换 → restart → 读 `alist` 进程 `/proc/<pid>/environ` 确认 `no_proxy=*.aliyundrive.com,*.115.com,*.115cdn.net`；幂等分支、找不到 `no_proxy` 行时的降级分支各自验证
 
-脚本合计 6 个文件、10288 行、约 428 KB。
+脚本合计 6 个文件、10395 行、约 430 KB。
 
 ---
 
