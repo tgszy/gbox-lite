@@ -788,8 +788,12 @@ function user_emby_fast() {
 
 fuck_cors() {
     emby_name=${1:-emby}
-    docker exec $emby_name sh -c "cp /system/dashboard-ui/modules/htmlvideoplayer/plugin.js /system/dashboard-ui/modules/htmlvideoplayer/plugin.js_backup && sed -i 's/&&(elem\.crossOrigin=initialSubtitleStream)//g' /system/dashboard-ui/modules/htmlvideoplayer/plugin.js"
-    docker exec $emby_name sh -c "cp /system/dashboard-ui/modules/htmlvideoplayer/basehtmlplayer.js /system/dashboard-ui/modules/htmlvideoplayer/basehtmlplayer.js_backup && sed -i 's/mediaSource\.IsRemote&&"DirectPlay"===playMethod?null:"anonymous"/null/g' /system/dashboard-ui/modules/htmlvideoplayer/basehtmlplayer.js"
+    local d="/system/dashboard-ui/modules/htmlvideoplayer"
+    # 备份用 [ -f ] || cp：重复执行不会把"已打补丁的版本"备份进去，保证备份始终是干净的原件
+    docker exec "$emby_name" sh -c "[ -f $d/plugin.js_backup ] || cp $d/plugin.js $d/plugin.js_backup; sed -i 's/&&(elem\.crossOrigin=initialSubtitleStream)//g' $d/plugin.js"
+    # 注意：sed 表达式里的双引号必须写成 \"。写成 " 会被外层双引号直接吃掉，
+    # 实际传给 sed 的模式会变成 ...IsRemote&&DirectPlay===playMethod?null:anonymous，永远匹配不到（静默 no-op）
+    docker exec "$emby_name" sh -c "[ -f $d/basehtmlplayer.js_backup ] || cp $d/basehtmlplayer.js $d/basehtmlplayer.js_backup; sed -i 's/mediaSource\.IsRemote&&\"DirectPlay\"===playMethod?null:\"anonymous\"/null/g' $d/basehtmlplayer.js"
 }
 
 general_uninstall() {
@@ -2479,8 +2483,11 @@ function user_gbox() {
             fi
 
             # 构建挂载选项
+            # 注意：叠加 mount_opts（如 :ro）时必须重新带上 -v，
+            # 否则拼进 docker run 后会变成一个裸的 "/host:/ctr:ro"，docker 会把它当镜像名，
+            # 而此时旧 g-box 已被 rm -f，安装会彻底失败。
             local mount_str="-v $host_path:$container_path"
-            [[ -n "$mount_opts" && "$mount_opts" != "$container_path" ]] && mount_str="$host_path:$container_path:$mount_opts"
+            [[ -n "$mount_opts" && "$mount_opts" != "$container_path" ]] && mount_str="-v $host_path:$container_path:$mount_opts"
 
             # 添加到 extra_volumes
             extra_volumes+="$mount_str "
@@ -4505,3 +4512,4 @@ case $1 in
         main_menu
         ;;
 esac
+# EOF:xy_ailg.sh

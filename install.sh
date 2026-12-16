@@ -661,19 +661,24 @@ setup_gh_base() {
 # 单文件下载（并行用，不打进度）
 _dl_quiet() {   # $1=url $2=输出 $3=超时 $4=代理(可空)
     local url="$1" out="$2" mt="$3" px="$4"
+    local rc=0
     : > "$out" 2>/dev/null
     if [ -n "$px" ]; then
         # 同 _gh_probe_speed：清空 no_proxy，确保真的走代理
-        no_proxy= NO_PROXY= curl -sL --connect-timeout 10 --max-time "$mt" \
+        # -f：4xx/5xx 直接判失败，别把错误页当脚本下下来
+        no_proxy= NO_PROXY= curl -fsL --connect-timeout 10 --max-time "$mt" \
             --retry 1 --retry-delay 1 --retry-connrefused \
             --speed-time 20 --speed-limit 8192 -x "$px" \
-            -o "$out" "$url" 2>/dev/null
+            -o "$out" "$url" 2>/dev/null || rc=$?
     else
-        curl -sL --connect-timeout 10 --max-time "$mt" \
+        curl -fsL --connect-timeout 10 --max-time "$mt" \
             --retry 1 --retry-delay 1 --retry-connrefused \
             --speed-time 20 --speed-limit 8192 --noproxy '*' \
-            -o "$out" "$url" 2>/dev/null
+            -o "$out" "$url" 2>/dev/null || rc=$?
     fi
+    # 退出码落盘：调用方在后台子 shell 里跑，拿不到 $?，只能靠这个文件
+    echo "$rc" > "${out}.rc" 2>/dev/null
+    return $rc
 }
 
 # 按文件大小给下载超时预算
@@ -687,10 +692,16 @@ _dl_maxtime() {
 }
 
 # 内容校验：光有大小不算，得下到真东西
+# 两道关：① curl 退出码必须为 0（-f 之后 4xx/5xx 也会失败）
+#        ② 文件末尾必须带 EOF:<文件名> 标记 —— 截断文件、代理劫持页、CDN 旧版全部过不了
 _dl_verify() {
     local file="$1" f="$2"
     [ -s "$f" ] || return 1
+    if [ -f "${f}.rc" ]; then
+        [ "$(cat "${f}.rc" 2>/dev/null)" = "0" ] || return 1
+    fi
     sed -i '1s/^\xEF\xBB\xBF//' "$f" 2>/dev/null
+    tail -c 300 "$f" 2>/dev/null | grep -q "EOF:${file}" || return 1
     case "$file" in
         "xy_ailg.sh")         grep -q "fuck_docker" "$f" ;;
         "xy_utils.sh")        grep -q "setup_colors" "$f" ;;

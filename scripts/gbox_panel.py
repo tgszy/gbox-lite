@@ -541,3 +541,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+# EOF:gbox_panel.py

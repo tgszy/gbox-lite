@@ -5,6 +5,94 @@
 
 ---
 
+## v0.1.18
+
+外部审计把仓库过了一遍（12 高危 / 21 中危 / 15 低危，另确认 19 条误报）。这一版只修「不改就会毁东西」和「改了等于没改」的那批，不动任何交互流程。
+
+### 四条会导致数据丢失或脚本自杀的
+
+**1. `restore_single_container()` 定义在 `return 0` 之后，等于从未注册**（`xy_utils.sh`）
+
+bash 的函数定义是运行时命令，`return` 之后的定义不会执行。3 处调用全部 `command not found`，`restored_count` 恒为 0，函数末尾还会 `rm -f "$containers_file"` 把配置清单删掉。
+
+只有没装 jq 的机器会走 `restore_containers_simple` 这条分支，所以问题一直没暴露——那些机器点「更新镜像」的结果是：旧容器被删、配置清单被清空、无法恢复，只能重装。
+
+现在把函数体整体前移到 `restore_containers_simple()` 的第一个语句。
+
+**2. `docker wait` 的退出码取错，解压失败被报成「处理成功」**（`xy_utils.sh`）
+
+```bash
+docker wait $running_container_id >/dev/null 2>&1
+extract_status=$?
+```
+
+`docker wait` 自身的退出码是 0（"成功等到容器结束"），容器真实退出码走标准输出，被 `>/dev/null` 扔掉了。磁盘满、断流、404，`extract_status` 照样是 0 → 打印「√ 处理成功」→ 上层 `rm -f` 删掉下载缓存。
+
+结果是一份解压到一半的 `/dist/xiaoya`，`config.mp4` 半截会让 Emby 起不来，而源文件已经没了。
+
+现在取标准输出、判空、失败时打印容器尾部 30 行日志，把问题留给下一次重试而不是静默吞掉。
+
+**3. `wait_gbox_start` 用 `kill -USR1 $$` 把自己杀掉**（`xy_utils.sh`）
+
+全仓库没有任何 USR1/USR2 的 trap，管道子 shell 里的 `$$` 仍是主脚本 PID。信号默认动作是终止进程——所以「G-Box 启动成功！」打印出来的下一秒，脚本自己就没了，后面的 `docker inspect`、`docker network connect`、写 `emby_server.txt` 全部不执行。
+
+`emby_close_6908_port` 改完 emby 会重启 g-box，必经此处。
+
+现在改成轮询日志文件，不再依赖任何信号。
+
+**4. 重建 g-box 时 `-v` 前缀丢失，带 `:ro` 的挂载直接把安装打挂**（`xy_ailg.sh`）
+
+```bash
+mount_str="-v $host_path:$container_path"
+[[ -n "$mount_opts" ]] && mount_str="$host_path:$container_path:$mount_opts"   # -v 没了
+```
+
+用户输入 `/vol6/video:/strm:ro` 时，这个字符串会被 docker 当成镜像名。而旧 g-box 已经在前面被 `rm -f` —— 安装彻底失败，容器也没了。
+
+### 三条静默失效的
+
+**5. 下载校验能在文件头就通过，截断脚本会被 `bash` 执行**（`install.sh`）
+
+原来每个文件只 `grep` 一个标志字符串，而这些标志的位置分别是：`xy_utils.sh` 3.3%、`xy_sync.sh` 5.3%、`gbox_panel.py` 2.3%、`share_resources.sh` 1.3%。**下到前 4KB 就能通过校验**，一个被截断的脚本会被 `chmod +x` 然后 `bash xy_ailg.sh`，`source` 到一半函数缺失，跑到建容器才崩——比一开始就报错更坏。
+
+现在三道关：
+
+| 关卡 | 作用 |
+|---|---|
+| `curl -f` | 4xx/5xx 直接失败，不再把错误页当脚本执行 |
+| 退出码落盘 `.rc` | 后台子 shell 拿不到 `$?`，靠文件判断超时/断流 |
+| 每个脚本末行 `# EOF:<文件名>` | 截断文件、劫持页、CDN 旧版缓存全部过不了 |
+
+**6. 用上一轮的文件名删掉刚下好的清单**（`share_resources.sh`）
+
+`local file_name` 写在 `if` 分支里，未选中的轮次不会重新赋值，`else` 分支拿的是上一轮的值——正好把上一轮刚下好的那份删掉，日志还显示「成功下载」。
+
+**7. `docker run` 失败也报「安装成功」**（`xy_sync.sh`）
+
+镜像路径错、端口冲突、同名残留时 `docker run` 失败仍打印成功；而旧容器已经在前面 `rm -f` 了。现在判返回值，失败直接报错并列出残留容器。
+
+### 两处「写了等于没写」
+
+**8. `fuck_cors` 的 sed 模式被外层双引号吃掉**（`xy_ailg.sh`）
+
+```bash
+sh -c "... sed -i 's/mediaSource\.IsRemote&&"DirectPlay"===...'"
+```
+
+内层 `"DirectPlay"` 会终止外层双引号，实际传给 sed 的模式是 `...IsRemote&&DirectPlay===playMethod?null:anonymous` —— 少了引号，永远匹配不到，CORS 补丁一直是 no-op。现在改成 `\"`，顺带把备份改成 `[ -f ] || cp`，重复执行不会把打过补丁的文件备份进去。
+
+**9. 关闭 6908 时不校验改写结果就删容器**（`xy_utils.sh`）
+
+`sed` 找不到匹配同样返回 0。模板没改成功也照样 `docker rm --force` emby，再用原样模板重建——6908 依旧开着、`only_for_emby` 也没接上，用户以为功能生效了。
+
+现在删容器前逐项校验模板（必须有 `only_for_emby`、必须没有 `6908:6908`、`xiaoya.host` 必须已改写），任一项不过就中止，Emby 一行不动。同时加了回滚点：先把原容器改名挪开而不是直接删，新容器起来后才清理；新容器创建失败就把旧的改回来启动。
+
+### 没改的
+
+审计里 19 条确认误报（`INFO/ERROR/WARN` 变量与函数同名、`${var:?}` 已覆盖空值删除等），一条没动。Unraid 相关的高危（`/boot/config/go` 被清空）留到下一版——飞牛用户走不到那条路。
+
+---
+
 ## v0.1.17
 
 初始化这段整个理了一遍。原来 `bash install.sh` 到看见菜单，最坏四五分钟，而且大头花在跟脚本下载毫无关系的事情上；现在十秒左右。

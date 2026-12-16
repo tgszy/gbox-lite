@@ -197,10 +197,12 @@ select_share_resources() {
         for i in {0..2}; do
             local key=${share_names[$i]}
             local status=$(get_selected_status "$key")
+            # 必须在每轮开头无条件赋值：local 不会在新一轮清空旧值，
+            # 否则未选中的轮次会拿上一轮的文件名去 rm，把刚下好的清单删掉
+            local file_name="${key}share_list.txt"
             if [ $status -eq 1 ]; then
                 INFO "正在下载${share_descriptions[$i]}..."
-                local file_name="${key}share_list.txt"
-                curl -s -o "$config_dir/$file_name" "$base_url/$file_name"
+                curl -fsS --connect-timeout 8 --max-time 60 -o "$config_dir/$file_name" "$base_url/$file_name" || true
                 
                 # 检查下载的文件是否有效
                 if check_file_valid "$config_dir/$file_name"; then
@@ -230,3 +232,4 @@ select_share_resources() {
     # 下载选中的资源
     download_selected_resources
 } 
+# EOF:share_resources.sh

@@ -580,9 +580,15 @@ function xy_emby_sync() {
         echo -e "\033[36m[DEBUG] 镜像名称: ${emd_image}\033[0m"
 
         # 使用数组构建 docker run 命令
-        docker run -d --name "${container_name}" "${docker_args[@]}" \
+        # 必须判结果：旧容器在上面已经被 docker rm -f 掉了，
+        # 这里失败还报"安装成功"的话，用户得到的是"旧的没了、新的没起来"
+        if ! docker run -d --name "${container_name}" "${docker_args[@]}" \
             -v "${mount_path}:/media.img" -v "${img_parent_dir}:/ailg" --privileged --net=host --restart=always \
-            "${emd_image}" --dirs "${output_string}" ${rebuild_env_var} ${clean_env_var} ${dns_env_var}
+            "${emd_image}" --dirs "${output_string}" ${rebuild_env_var} ${clean_env_var} ${dns_env_var} >/dev/null; then
+            echo -e "\033[31m容器创建失败（docker run 返回非 0），旧容器已被移除，请检查镜像/端口/挂载后重试\033[0m"
+            docker ps -a --filter "name=^${container_name}$" --format '  残留: {{.Names}} {{.Status}}' 2>/dev/null || true
+            return 1
+        fi
         echo -e "小雅Emby爬虫G-Box专用版安装成功了！"
         return 0
     else
@@ -590,3 +596,4 @@ function xy_emby_sync() {
         return 1
     fi
 }
+# EOF:xy_sync.sh

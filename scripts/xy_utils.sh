@@ -882,6 +882,58 @@ restore_containers() {
 }
 
 restore_containers_simple() {
+    function restore_single_container() {
+        local run_cmd="docker run -d --name \"$container_name\""
+        
+        if [ "$network_mode" = "host" ]; then
+            run_cmd="$run_cmd --net=host"
+        elif [ -n "$network_mode" ] && [ "$network_mode" != "default" ]; then
+            run_cmd="$run_cmd --net=$network_mode"
+        fi
+        
+        if [ -n "$restart_policy" ] && [ "$restart_policy" != "no" ]; then
+            run_cmd="$run_cmd --restart=$restart_policy"
+        fi
+        
+        if [ "$privileged" = "true" ]; then
+            run_cmd="$run_cmd --privileged"
+        fi
+        
+        for mount in $mounts; do
+            if [[ "$mount" == *":"* ]]; then
+                run_cmd="$run_cmd -v $mount"
+            fi
+        done
+        
+        for env in $env_vars; do
+            if [ -n "$env" ]; then
+                run_cmd="$run_cmd -e \"$env\""
+            fi
+        done
+        
+        for port in $ports; do
+            if [[ "$port" == *":"* ]]; then
+                run_cmd="$run_cmd -p $port"
+            fi
+        done
+        
+        run_cmd="$run_cmd $image_name"
+        
+        INFO "恢复容器 $container_name..."
+        if eval "$run_cmd"; then
+            if [ "$container_status" = "running" ]; then
+                INFO "容器 $container_name 恢复并启动成功"
+            else
+                INFO "容器 $container_name 恢复成功，正在恢复到原始状态（停止）..."
+                docker stop "$container_name" > /dev/null 2>&1
+                INFO "容器 $container_name 已停止，与原始状态一致"
+            fi
+            restored_count=$((restored_count + 1))
+        else
+            ERROR "容器 $container_name 恢复失败"
+            failed_count=$((failed_count + 1))
+        fi
+    }
     local containers_file="$1"
     local image_name="$2"
     local restored_count=0
@@ -967,58 +1019,6 @@ restore_containers_simple() {
         return 0
     fi
     
-    function restore_single_container() {
-        local run_cmd="docker run -d --name \"$container_name\""
-        
-        if [ "$network_mode" = "host" ]; then
-            run_cmd="$run_cmd --net=host"
-        elif [ -n "$network_mode" ] && [ "$network_mode" != "default" ]; then
-            run_cmd="$run_cmd --net=$network_mode"
-        fi
-        
-        if [ -n "$restart_policy" ] && [ "$restart_policy" != "no" ]; then
-            run_cmd="$run_cmd --restart=$restart_policy"
-        fi
-        
-        if [ "$privileged" = "true" ]; then
-            run_cmd="$run_cmd --privileged"
-        fi
-        
-        for mount in $mounts; do
-            if [[ "$mount" == *":"* ]]; then
-                run_cmd="$run_cmd -v $mount"
-            fi
-        done
-        
-        for env in $env_vars; do
-            if [ -n "$env" ]; then
-                run_cmd="$run_cmd -e \"$env\""
-            fi
-        done
-        
-        for port in $ports; do
-            if [[ "$port" == *":"* ]]; then
-                run_cmd="$run_cmd -p $port"
-            fi
-        done
-        
-        run_cmd="$run_cmd $image_name"
-        
-        INFO "恢复容器 $container_name..."
-        if eval "$run_cmd"; then
-            if [ "$container_status" = "running" ]; then
-                INFO "容器 $container_name 恢复并启动成功"
-            else
-                INFO "容器 $container_name 恢复成功，正在恢复到原始状态（停止）..."
-                docker stop "$container_name" > /dev/null 2>&1
-                INFO "容器 $container_name 已停止，与原始状态一致"
-            fi
-            restored_count=$((restored_count + 1))
-        else
-            ERROR "容器 $container_name 恢复失败"
-            failed_count=$((failed_count + 1))
-        fi
-    }
 }
 
 xy_media_reunzip() {
@@ -1178,8 +1178,18 @@ xy_media_reunzip() {
                             7z x -aoa -bb1 -mmt=16 \"${file_to_download}\" -o\"/dist/xiaoya\" ; \
                         fi")
             
-            docker wait $running_container_id >/dev/null 2>&1
-            extract_status=$?
+            # 注意：docker wait 自身的退出码恒为 0，容器真实退出码要靠标准输出取值
+            if [ -z "$running_container_id" ]; then
+                extract_status=1
+                ERROR "解压容器创建失败（docker run 未返回容器 ID）"
+            else
+                extract_status=$(docker wait "$running_container_id" 2>/dev/null) || extract_status=1
+                [ -z "$extract_status" ] && extract_status=1
+                if [ "$extract_status" != "0" ]; then
+                    ERROR "解压容器退出码 $extract_status，尾部日志："
+                    docker logs --tail 30 "$running_container_id" 2>&1 | sed 's/^/    /' || true
+                fi
+            fi
             running_container_id=""
         else
             running_container_id=$(docker run -d --rm --net=host \
@@ -1196,8 +1206,18 @@ xy_media_reunzip() {
                             7z x -aoa -bb1 -mmt=16 \"${file_to_download}\" -o\"/dist/xiaoya\" ; \
                         fi")
             
-            docker wait $running_container_id >/dev/null 2>&1
-            extract_status=$?
+            # 注意：docker wait 自身的退出码恒为 0，容器真实退出码要靠标准输出取值
+            if [ -z "$running_container_id" ]; then
+                extract_status=1
+                ERROR "解压容器创建失败（docker run 未返回容器 ID）"
+            else
+                extract_status=$(docker wait "$running_container_id" 2>/dev/null) || extract_status=1
+                [ -z "$extract_status" ] && extract_status=1
+                if [ "$extract_status" != "0" ]; then
+                    ERROR "解压容器退出码 $extract_status，尾部日志："
+                    docker logs --tail 30 "$running_container_id" 2>&1 | sed 's/^/    /' || true
+                fi
+            fi
             running_container_id=""
         fi
         
@@ -1500,34 +1520,34 @@ wait_gbox_start() {
     
     INFO "等待G-Box容器 ${container_name} 启动..."
     
-    timeout $timeout docker exec "$container_name" tail -f /opt/alist/log/alist.log 2>&1 | while IFS= read -r line; do
-        echo -e "$line"
-        
-        if [[ "$line" == *"$TARGET_LOG_LINE_SUCCESS"* ]]; then
+    # 原实现用 `kill -USR1 $$` 跳出管道等待，但全仓库没有注册 USR1/USR2 的 trap，
+    # 管道子 shell 里的 $$ 仍是主脚本 PID，信号默认动作是终止进程 ——
+    # 表现就是"打印启动成功后脚本自己消失"，后续接网络/写 emby_server.txt 全不执行。
+    # 改为轮询日志文件，不再依赖任何信号。
+    local elapsed=0 next_report=30
+    while :; do
+        if docker exec "$container_name" sh -c "grep -q '$TARGET_LOG_LINE_SUCCESS' /opt/alist/log/alist.log" >/dev/null 2>&1; then
             INFO "G-Box容器 ${container_name} 启动成功！"
-            kill -USR1 $$ 2>/dev/null || true
-            break
+            return 0
         fi
         
-        local current_time=$(date +%s)
-        local elapsed_time=$((current_time - start_time))
-        if [ "$elapsed_time" -gt $timeout ]; then
+        elapsed=$(( $(date +%s) - start_time ))
+        
+        if [ "$elapsed" -ge "$timeout" ]; then
             WARN "G-Box容器 ${container_name} 未正常启动超时 10 分钟！"
-            kill -USR2 $$ 2>/dev/null || true
-            break
+            docker exec "$container_name" sh -c 'tail -n 8 /opt/alist/log/alist.log' 2>&1 | sed 's/^/    /' || true
+            return 1
         fi
+        
+        if [ "$elapsed" -ge "$next_report" ]; then
+            INFO "仍在等待启动... (已等待 ${elapsed}s)"
+            next_report=$((next_report + 30))
+        fi
+        
+        sleep 3
     done
     
-    local exit_code=$?
-    if [ $exit_code -eq 124 ]; then
-        WARN "G-Box容器 ${container_name} 未正常启动超时 10 分钟！"
-        return 1
-    elif [ $exit_code -eq 0 ]; then
-        return 0
-    else
-        WARN "G-Box容器 ${container_name} 启动过程中出现错误！"
-        return 1
-    fi
+    return 1
 }
 
 # 确保 runlike 工具就绪：缓存命中直接复用，否则按当前架构下载
@@ -1697,28 +1717,62 @@ emby_close_6908_port() {
     xiaoya_host=$(ip route get 223.5.5.5 | grep -oE 'src [0-9.]+' | grep -oE '[0-9.]+' | head -1) 
     
     INFO "更改容器 host 配置"
-    sed -i "s/--add-host xiaoya.host.*/--add-host xiaoya.host:${xiaoya_host} \\\/" "${GBOX_TMP}/container_update_${emby_name}_$$"
+    local tpl="${GBOX_TMP}/container_update_${emby_name}_$$"
+    sed -i "s/--add-host xiaoya.host.*/--add-host xiaoya.host:${xiaoya_host} \\\/" "$tpl"
     
-    if ! docker stop "${emby_name}" > /dev/null 2>&1; then
-        if ! docker kill "${emby_name}" > /dev/null 2>&1; then
+    # 改写结果必须逐项校验再动手删容器：
+    # sed 在找不到匹配时同样返回 0，不校验就会拿"根本没改过"的模板把原容器删掉重建，
+    # 结果 6908 依旧开着、only_for_emby 也没接上，而用户以为功能生效了
+    local tpl_bad=0
+    grep -q "only_for_emby" "$tpl" || { ERROR "模板未写入 only_for_emby 网络"; tpl_bad=1; }
+    grep -q "6908:6908" "$tpl" && { ERROR "模板中 6908 端口映射未被移除"; tpl_bad=1; }
+    grep -q -- "--add-host xiaoya.host:" "$tpl" || { ERROR "模板中 xiaoya.host 解析未被改写"; tpl_bad=1; }
+    if [ "$tpl_bad" -ne 0 ]; then
+        ERROR "改写校验未通过，已中止。Emby 容器未做任何改动。"
+        ERROR "改写后的模板保留在：$tpl"
+        return 1
+    fi
+    
+    # 回滚点：不直接 rm。先把原容器改名挪开，等新容器成功起来再删；
+    # 新容器创建失败时把旧容器改回来启动，避免"旧的没了、新的没起来"
+    local rollback_name="${emby_name}__bak_$$"
+    local renamed=0
+    docker rename "${emby_name}" "$rollback_name" > /dev/null 2>&1 && renamed=1
+    local stop_target="${emby_name}"
+    [ "$renamed" -eq 1 ] && stop_target="$rollback_name"
+    
+    if ! docker stop "$stop_target" > /dev/null 2>&1; then
+        if ! docker kill "$stop_target" > /dev/null 2>&1; then
             ERROR "停止 ${emby_name} 容器失败！"
+            [ "$renamed" -eq 1 ] && docker rename "$rollback_name" "$emby_name" > /dev/null 2>&1
             return 1
         fi
     fi
     INFO "停止 ${emby_name} 容器成功！"
     
-    if ! docker rm --force "${emby_name}" > /dev/null 2>&1; then
-        ERROR "删除 ${emby_name} 容器失败！"
-        return 1
+    if [ "$renamed" -eq 0 ]; then
+        if ! docker rm --force "${emby_name}" > /dev/null 2>&1; then
+            ERROR "删除 ${emby_name} 容器失败！"
+            return 1
+        fi
     fi
     
     # remove any attach flags produced by runlike (e.g. '-a STDOUT') because docker rejects combining -a and -d
-    sed -r -i 's/ -a [^[:space:]]+//g; s/ --attach [^[:space:]]+//g' "${GBOX_TMP}/container_update_${emby_name}_$$"
-    if bash "${GBOX_TMP}/container_update_${emby_name}_$$"; then
-        rm -f "${GBOX_TMP}/container_update_${emby_name}_$$"
+    sed -r -i 's/ -a [^[:space:]]+//g; s/ --attach [^[:space:]]+//g' "$tpl"
+    if bash "$tpl"; then
+        rm -f "$tpl"
+        [ "$renamed" -eq 1 ] && docker rm --force "$rollback_name" > /dev/null 2>&1
         wait_emby_start "$emby_name"
     else
         ERROR "创建 ${emby_name} 容器失败！"
+        if [ "$renamed" -eq 1 ]; then
+            ERROR "正在回滚到原容器 ..."
+            if docker rename "$rollback_name" "$emby_name" > /dev/null 2>&1 && docker start "$emby_name" > /dev/null 2>&1; then
+                INFO "已回滚为原容器，6908 端口保持原状"
+            else
+                ERROR "回滚失败，原容器名为 ${rollback_name}，请手动执行：docker rename ${rollback_name} ${emby_name} && docker start ${emby_name}"
+            fi
+        fi
         return 1
     fi
     
@@ -3027,3 +3081,4 @@ export -f INFO ERROR WARN \
     cleanup_invalid_loops get_loop_from_state_file update_loop_state_file check_loop_binding smart_bind_loop_device \
     check_proxy_health setup_gh_proxy gh_curl check_github_direct check_dockerhub_direct \
     modify_container_interactive modify_config_menu modify_mount modify_env modify_network modify_extra_params rebuild_container
+# EOF:xy_utils.sh
