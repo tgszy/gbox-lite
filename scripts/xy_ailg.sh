@@ -362,7 +362,7 @@ function user_emby_fast() {
         
         do_download() {
             docker exec $docker_name ali_clear -1 > /dev/null 2>&1
-            docker run --rm --net=host -v $target_dir:/image ailg/ggbond:latest \
+            docker run --rm --net=host -v "$target_dir:/image" ailg/ggbond:latest \
                 aria2c -o /image/$file_name --auto-file-renaming=false --allow-overwrite=true -c -x6 --no-proxy="*" "$download_url"
         }
         
@@ -411,7 +411,7 @@ function user_emby_fast() {
         
         if [[ $ok_115 =~ ^[Yy]$ ]]; then
             docker exec $docker_name ali_clear -1 > /dev/null 2>&1
-            docker run --rm --net=host -v $image_dir:/image ailg/ggbond:latest \
+            docker run --rm --net=host -v "$image_dir:/image" ailg/ggbond:latest \
                 aria2c -o /image/test.mp4 --auto-file-renaming=false --allow-overwrite=true -c -x6 --no-proxy="*" "$docker_addr/d/ailg_jf/115/gbox_intro.mp4" > /dev/null 2>&1
             test_file_size=$(du -b $image_dir/test.mp4 2>/dev/null | cut -f1)
             if [[ ! -f $image_dir/test.mp4.aria2 ]] && [[ $test_file_size -eq 17675105 ]]; then
@@ -477,7 +477,7 @@ function user_emby_fast() {
             ;;
         [Bb])
             clear
-            return 0
+            return $GBOX_CANCEL_SIGNAL
             ;;
         [Qq])
             exit ${GBOX_EXIT_SIGNAL}
@@ -537,7 +537,6 @@ function user_emby_fast() {
         get_emby_image 4.9.0.38
         init="run"
         emd_name="xy-emd"
-        entrypoint_mount="entrypoint_emd"
         check_port "emby"
     fi
     get_emby_status
@@ -650,14 +649,13 @@ function user_emby_fast() {
         fi
         local_config_size=$(du -b $image_dir_config/$emby_ailg_config | cut -f1)
     else
+        # 外层已确定 $emby_img_config 存在，这里只需再看有没有更精确的 $emby_ailg_config
         if [ -f "$image_dir_config/$emby_ailg_config" ]; then
             local_config_size=$(du -b $image_dir_config/$emby_ailg_config | cut -f1)
-        elif [ -f "$image_dir_config/$emby_img_config" ]; then
-            local_config_size=$(du -b $image_dir_config/$emby_img_config | cut -f1)
         else
-            local_config_size=""
+            local_config_size=$(du -b $image_dir_config/$emby_img_config | cut -f1)
         fi
-        
+
         if [ -n "$remote_config_size" ] && [ "$local_config_size" -lt "$remote_config_size" ]; then
             down_config_img
             if [ $? -ne 0 ]; then
@@ -667,15 +665,14 @@ function user_emby_fast() {
         fi
     fi
 
-    echo "$local_size $remote_size $image_dir/$emby_ailg $media_dir"
     mount | grep -qF "$media_dir" && umount "$media_dir"
     if [ "$local_size" -eq "$remote_size" ]; then
         if [ -f "$image_dir/$emby_img" ]; then
-            docker run -i --privileged --rm --net=host -v ${image_dir}:/ailg -v $media_dir:/mount_emby ailg/ggbond:latest \
+            docker run -i --privileged --rm --net=host -v "${image_dir}:/ailg" -v "${media_dir}:/mount_emby" ailg/ggbond:latest \
                 bash -c "exp_ailg \"/ailg/${emby_img}\" \"/mount_emby\" ${expand_size} || { echo '执行媒体库镜像扩容失败'; exit 1; }"
             [ $? -eq 0 ] && _expand_save_g "${image_dir}/${emby_img}" "${expand_size:-0}"
         else
-            docker run -i --privileged --rm --net=host -v ${image_dir}:/ailg -v $media_dir:/mount_emby ailg/ggbond:latest \
+            docker run -i --privileged --rm --net=host -v "${image_dir}:/ailg" -v "${media_dir}:/mount_emby" ailg/ggbond:latest \
                 bash -c "exp_ailg \"/ailg/${emby_ailg}\" \"/mount_emby\" ${expand_size} || { echo '执行媒体库镜像扩容失败'; exit 1; }"
             [ $? -eq 0 ] && _expand_save_g "${image_dir}/${emby_img}" "${expand_size:-0}"
         fi
@@ -688,12 +685,12 @@ function user_emby_fast() {
     if [ -n "$local_config_size" ] && [ -n "$remote_config_size" ] && [ "$local_config_size" -eq "$remote_config_size" ]; then
         if [ -f "$image_dir_config/$emby_img_config" ]; then
             INFO "开始处理配置文件镜像..."
-            docker run -i --privileged --rm --net=host -v ${image_dir_config}:/ailg_config -v $config_mount_dir:/mount_config ailg/ggbond:latest \
+            docker run -i --privileged --rm --net=host -v "${image_dir_config}:/ailg_config" -v "${config_mount_dir}:/mount_config" ailg/ggbond:latest \
                 bash -c "strmhelper \"/ailg_config/${emby_img_config}\" \"/mount_config\" \"${strmhelper_mode}\" && exp_ailg \"/ailg_config/${emby_img_config}\" \"/mount_config\" ${expand_size_config} || { echo '执行strmhelper失败'; exit 1; }"
             [ $? -eq 0 ] && _expand_save_g "${image_dir_config}/${emby_img_config}" "${expand_size_config:-0}"
         elif [ -f "$image_dir_config/$emby_ailg_config" ]; then
             INFO "开始解压配置文件镜像..."
-            docker run -i --privileged --rm --net=host -v ${image_dir_config}:/ailg_config -v $config_mount_dir:/mount_config ailg/ggbond:latest \
+            docker run -i --privileged --rm --net=host -v "${image_dir_config}:/ailg_config" -v "${config_mount_dir}:/mount_config" ailg/ggbond:latest \
                 bash -c "strmhelper \"/ailg_config/${emby_ailg_config}\" \"/mount_config\" \"${strmhelper_mode}\" && exp_ailg \"/ailg_config/${emby_img_config}\" \"/mount_config\" ${expand_size_config} || { echo '执行strmhelper失败'; exit 1; }"
             [ $? -eq 0 ] && _expand_save_g "${image_dir_config}/${emby_img_config}" "${expand_size_config:-0}"
         else
@@ -711,7 +708,6 @@ function user_emby_fast() {
 
     INFO "开始安装小雅emby……"
     host=$(echo $docker_addr | cut -f1,2 -d:)
-    host_ip=$(echo $docker_addr | cut -d':' -f2 | tr -d '/')
     if ! [[ -f /etc/nsswitch.conf ]]; then
         echo -e "hosts:\tfiles dns\nnetworks:\tfiles" > /etc/nsswitch.conf
     fi
@@ -738,7 +734,7 @@ function user_emby_fast() {
         fi
         
         docker run -d --name $emby_name -v /etc/nsswitch.conf:/etc/nsswitch.conf \
-            -v $image_dir/$emby_img:/media.img \
+            -v "$image_dir/$emby_img:/media.img" \
             $config_mount_params \
             $ailg_mount_params \
             -v "$image_dir/run":/etc/cont-init.d/run \
@@ -746,7 +742,7 @@ function user_emby_fast() {
             -e UID=0 -e GID=0 -e GIDLIST=0 \
             --net=host \
             --privileged --add-host="xiaoya.host:127.0.0.1" --restart always $emby_image
-        echo "http://127.0.0.1:6908" > $config_dir/emby_server.txt
+        echo "http://127.0.0.1:6908" > "$config_dir/emby_server.txt"
         fuck_cors "$emby_name"
     fi
 
@@ -858,7 +854,7 @@ ailg_uninstall() {
             ;;
         [Bb])
             clear
-            return 0
+            return $GBOX_CANCEL_SIGNAL
             ;;
         [Qq])
             exit ${GBOX_EXIT_SIGNAL}
@@ -910,7 +906,7 @@ img_uninstall() {
             done
 
             while :; do
-                read -erp "输入序号：" img_select || { clear; return 0; }
+                read -erp "输入序号：" img_select || { clear; return $GBOX_CANCEL_SIGNAL; }
                 # 先校验是纯数字：非数字直接比较会报 integer expression expected，EOF 时还会死循环
                 if [[ ! "${img_select}" =~ ^[0-9]+$ ]]; then
                     ERROR "请输入数字序号（1-${#img_order[@]}）"
@@ -1189,7 +1185,7 @@ mount_img() {
             fi
 
             while :; do
-                read -erp "输入序号：" img_select || { clear; return 0; }
+                read -erp "输入序号：" img_select || { clear; return $GBOX_CANCEL_SIGNAL; }
                 # 先校验是纯数字：非数字直接比较会报 integer expression expected，EOF 时还会死循环
                 if [[ ! "${img_select}" =~ ^[0-9]+$ ]]; then
                     ERROR "请输入数字序号（1-${#img_order[@]}）"
@@ -1312,6 +1308,28 @@ mount_img() {
     fi
 }
 
+# 从开机自启文件里只删除"指定 img"的那一行。
+# 原来一律用 sed '/mount_ailg/d' 一刀切：挂多个 img 时会把别的镜像的自启项一起删掉，
+# 而 /boot/config/go 是 Unraid 的整机启动脚本，删错不可逆。
+# 现在按 img 路径精确匹配（双引号、单引号两种写法都算），grep 出错时不动原文件。
+drop_mount_line() {   # $1=自启文件  $2=img 路径
+    local f="$1" ip="$2" t rc
+    [ -f "$f" ] || return 0
+    t=$(mktemp "${GBOX_TMP:-/tmp}/drop.XXXXXX" 2>/dev/null) || return 1
+    # 只处理本 img 的两种引号写法，顺带把 "sleep 60 && ..." 前缀那种也涵盖
+    grep -vF -e "mount_ailg \"${ip}\"" -e "mount_ailg '${ip}'" "$f" > "$t" 2>/dev/null
+    rc=$?
+    # 0=有匹配已过滤，1=没有本 img 的行（输出即原样，回写无害），2+=出错则放弃
+    if [ "$rc" -le 1 ]; then
+        cat "$t" > "$f" 2>/dev/null
+    else
+        rm -f "$t"
+        return 1
+    fi
+    rm -f "$t"
+    return 0
+}
+
 auto_mount_ailg() {
     local img_path="$1"
     local img_name=$(basename "$img_path" .img)
@@ -1334,7 +1352,7 @@ auto_mount_ailg() {
     if [[ $OSNAME == "synology" ]];then
         if ! grep -qF -- "$COMMAND" /etc/rc.local; then
             cp -f /etc/rc.local /etc/rc.local.bak
-            sed -i '/mount_ailg/d' /etc/rc.local
+            drop_mount_line /etc/rc.local "$img_path"
             if grep -q 'exit 0' /etc/rc.local; then
                 sed -i "/exit 0/i\\/usr/bin/mount_ailg \"${img_path}\"" /etc/rc.local
             else
@@ -1371,12 +1389,41 @@ auto_mount_ailg() {
             fi
         fi
 
+        # Unraid 的 /boot/config/go 是整台机器的启动脚本，改坏了不可逆，所以这里每一步都要能全身而退。
+        # 旧写法 `grep -v "mount_ailg" go > tmp; mv tmp go` 有三个坑：
+        #   ① grep 失败 / GBOX_TMP 不可写时 mv 会把启动脚本覆盖成 0 字节
+        #   ② 宽匹配 "mount_ailg" 会把其它镜像的自启行一起删掉
+        #   ③ 写完不校验
         if [ -f /boot/config/go ]; then
-            grep -v "mount_ailg" /boot/config/go > ${GBOX_TMP}/config.go.tmp 2>/dev/null
-            mv ${GBOX_TMP}/config.go.tmp /boot/config/go
+            local go_new="${GBOX_TMP}/config.go.new.$$"
+            local go_bak="${GBOX_TMP}/config.go.bak.$$"
+            local go_rc
+            # 只匹配本脚本自己写过的那种行（sleep 60 && .../mount_ailg "…"）
+            # 注意 grep -v 的退出码：0=有输出、1=输出为空（全部被过滤）、2+=出错。
+            # 空输出在这里是正常结果（原文件只有本脚本那行），不能用 `if ! grep` 判，
+            # 否则会把它当成读取失败 —— 那又会变成新的不可达分支
+            grep -vE '^sleep 60 && .*/mount_ailg "([^"]*)"' /boot/config/go > "$go_new" 2>/dev/null
+            go_rc=$?
+            if [ "$go_rc" -gt 1 ]; then
+                WARN "读取 /boot/config/go 失败，已跳过清理（原文件未改动）"
+                rm -f "$go_new"
+            else
+                cp -p /boot/config/go "$go_bak" 2>/dev/null && INFO "已备份 /boot/config/go -> ${go_bak}"
+                # 用 cat > 原地写：保留原文件的属主与权限（/boot 是 vfat，mv 会换 inode）
+                if cat "$go_new" > /boot/config/go 2>/dev/null; then
+                    INFO "已清理旧的自动挂载行"
+                else
+                    WARN "写入 /boot/config/go 失败，尝试从备份恢复"
+                    [ -s "$go_bak" ] && cat "$go_bak" > /boot/config/go 2>/dev/null
+                fi
+                rm -f "$go_new"
+            fi
         fi
 
-        echo "sleep 60 && ${config_dir}/mount_ailg \"${img_path}\" > /tmp/mount_ailg.log" >> /boot/config/go
+        if ! echo "sleep 60 && ${config_dir}/mount_ailg \"${img_path}\" > /tmp/mount_ailg.log" >> /boot/config/go 2>/dev/null; then
+            ERROR "写入 /boot/config/go 失败，开机自启未生效"
+            return 1
+        fi
 
         INFO "已在 Unraid 的 /boot/config/go 中配置开机自启"
     elif [[ $OSNAME == "systemd" ]];then
@@ -1442,7 +1489,10 @@ wait_for_ready() {
     echo "=== $(date '+%Y-%m-%d %H:%M:%S') 开始自动挂载 ==="
     wait_for_ready
     /usr/bin/mount_ailg "$IMG_PATH"
-    echo "=== $(date '+%Y-%m-%d %H:%M:%S') 挂载完成，退出码: $? ==="
+    rc=$?
+    # 必须先存 rc：同一行里的 $(date) 是命令替换，执行后 $? 已经被改成 date 的退出码(0)，
+    # 写成 echo "=== $(date ...) 退出码: $?" 时日志里永远是 0，挂载失败也看不出来
+    echo "=== $(date '+%Y-%m-%d %H:%M:%S') 挂载完成，退出码: $rc ==="
 } >> "$LOG_FILE" 2>&1
 WRAPPEOF
 
@@ -1451,9 +1501,9 @@ WRAPPEOF
         {
             echo "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
             echo "@reboot sleep 30 && $wrapper_script \"${img_path}\""
-        } > ${GBOX_TMP}/cronjob.tmp
+        } > "${GBOX_TMP}/cronjob.tmp"
 
-        if crontab -l 2>/dev/null | grep -v mount_ailg >> ${GBOX_TMP}/cronjob.tmp; then
+        if crontab -l 2>/dev/null | grep -v mount_ailg >> "${GBOX_TMP}/cronjob.tmp"; then
             :
         fi
 
@@ -1501,14 +1551,15 @@ disable_auto_mount() {
     if [[ $OSNAME == "synology" ]];then
         if grep -qF -- "$COMMAND" /etc/rc.local 2>/dev/null; then
             cp -f /etc/rc.local /etc/rc.local.bak
-            sed -i '/mount_ailg/d' /etc/rc.local
+            drop_mount_line /etc/rc.local "$img_path"
             INFO "已从群晖系统的 /etc/rc.local 中移除开机自动挂载配置"
         fi
     elif [[ $OSNAME == "unraid" ]];then
         [ -z "${config_dir}" ] && get_config_path
 
         if grep -qF -- "$COMMAND" /boot/config/go 2>/dev/null; then
-            sed -i '/mount_ailg/d' /boot/config/go
+            cp -p /boot/config/go "/boot/config/go.bak.$(date +%s)" 2>/dev/null
+            drop_mount_line /boot/config/go "$img_path"
             INFO "已从 Unraid 的 /boot/config/go 中移除开机自动挂载配置"
         fi
 
@@ -1527,7 +1578,7 @@ disable_auto_mount() {
         fi
     elif [[ $OSNAME == "other" ]];then
         if crontab -l 2>/dev/null | grep -q "mount_ailg.*${img_path}"; then
-            crontab -l 2>/dev/null | grep -v "mount_ailg.*${img_path}" > ${GBOX_TMP}/cronjob.tmp
+            crontab -l 2>/dev/null | grep -v "mount_ailg.*${img_path}" > "${GBOX_TMP}/cronjob.tmp"
             crontab ${GBOX_TMP}/cronjob.tmp 2>/dev/null
             rm -f ${GBOX_TMP}/cronjob.tmp
             INFO "已从 crontab 中移除开机自动挂载配置"
@@ -1537,7 +1588,7 @@ disable_auto_mount() {
         rm -f "$wrapper_script" 2>/dev/null
     else
         if grep -qF -- "$img_path" /etc/rc.local 2>/dev/null; then
-            sed -i '/mount_ailg/d' /etc/rc.local
+            drop_mount_line /etc/rc.local "$img_path"
             INFO "已从 /etc/rc.local 中移除开机自动挂载配置"
         fi
     fi
@@ -1709,7 +1760,11 @@ manage_auto_mount() {
 
             while :; do
                 read -erp "请输入要卸载的镜像序号：" img_select
-                [ "$img_select" = "b" ] || [ "$img_select" = "B" ] && break 2
+                # break 2 只是跳出两层 while，函数依旧 return 0，外层还是会弹「按任意键返回」
+                if [ "$img_select" = "b" ] || [ "$img_select" = "B" ]; then
+                    clear
+                    return $GBOX_CANCEL_SIGNAL
+                fi
 
                 if [ "$img_select" = "0" ]; then
                     local all_success=1
@@ -1756,7 +1811,7 @@ manage_auto_mount() {
             ;;
         [Bb])
             clear
-            break
+            return $GBOX_CANCEL_SIGNAL
             ;;
         *)
             ERROR "输入错误，按任意键重新输入！"
@@ -1830,7 +1885,7 @@ expand_img() {
             printf "[ 0 ] \033[1;33m手动输入需要扩容的${expand_type}镜像的完整路径\n\033[0m"
 
             while :; do
-                read -erp "输入序号：" img_select || { clear; return 0; }
+                read -erp "输入序号：" img_select || { clear; return $GBOX_CANCEL_SIGNAL; }
                 # 先校验是纯数字：非数字直接比较会报 integer expression expected，EOF 时还会死循环
                 if [[ ! "${img_select}" =~ ^[0-9]+$ ]]; then
                     ERROR "请输入数字序号（1-${#img_order[@]}）"
@@ -1912,7 +1967,7 @@ expand_diy_img_path() {
     fi
     mount | grep -qF "${img_mount}" && umount "${img_mount}"
     
-    docker run -i --privileged --rm --net=host -v ${image_dir}:/ailg -v ${img_mount}:/mount_emby ailg/ggbond:latest \
+    docker run -i --privileged --rm --net=host -v "${image_dir}:/ailg" -v "${img_mount}:/mount_emby" ailg/ggbond:latest \
         exp_ailg "/ailg/$emby_img" "/mount_emby" ${expand_size}
     local _exp_rc=$?
 
@@ -1968,7 +2023,7 @@ user_selecto() {
         10) gbx_sub modify_container_interactive ;;
         11) gbx_sub emby_health_check_and_fix ;;
         12) gbx_sub emby_tune_49 ;;
-        [Bb]) clear; break ;;
+        [Bb]) clear; return $GBOX_CANCEL_SIGNAL ;;
         [Qq]) exit ${GBOX_EXIT_SIGNAL} ;;
         *)
             ERROR "输入错误，按任意键重新输入！"
@@ -2019,7 +2074,7 @@ function xy_emby_music() {
             --security-opt seccomp=unconfined \
             --rm \
             --net=host \
-            -v ${img_mount}:/media \
+            -v "${img_mount}:/media" \
             -v "${GBOX_TMP}:/download" \
             --workdir=/download \
             -e LANG=C.UTF-8 \
@@ -2047,7 +2102,7 @@ function xy_emby_music() {
             --security-opt seccomp=unconfined \
             --rm \
             --net=host \
-            -v ${img_mount}:/media \
+            -v "${img_mount}:/media" \
             -v "${GBOX_TMP}:/download" \
             --workdir=/download \
             -e LANG=C.UTF-8 \
@@ -2202,12 +2257,32 @@ fix_docker() {
         exit 1
     fi
 
-    # 与 choose_mirrors 同源，避免"这里写一套、那里写一套"各自漂移
+    # 与 choose_mirrors 同源，避免"这里写一套、那里写一套"各自漂移。
+    # 但候选池里的站是会失效的：原样全量写进 daemon.json，等于让它们接管所有裸
+    # docker pull，而 dockerd 的 Go HTTP client 不设读超时，撞上「只建连不回包」的站
+    # 会永久挂住（线上实测：fresno.xyz 空回复、dockerhub.anzu.vip 超时，
+    # 一次 pull 挂了 7 分 37 秒、read_bytes 全程 0）。所以落盘前先测活。
+    echo -e "\033[1;33m正在检测镜像加速站可用性（共 ${#GBOX_DOCKER_MIRRORS[@]} 个）……\033[0m"
     REGISTRY_URLS=()
-    local _rm
+    local _rm _probe
     for _rm in "${GBOX_DOCKER_MIRRORS[@]}"; do
-        REGISTRY_URLS+=("https://${_rm}")
+        _probe=$(curl -s -o /dev/null -w '%{http_code}' --head \
+            --connect-timeout 4 --max-time 8 "https://${_rm}/v2/" 2>/dev/null)
+        # Docker Registry 活着就会回 200/401/302/403；5xx、404、000 都算坏站
+        case "$_probe" in
+            200|401|302|403)
+                REGISTRY_URLS+=("https://${_rm}")
+                echo -e "  \033[1;32m✓\033[0m ${_rm}（HTTP ${_probe}）"
+                ;;
+            *)
+                echo -e "  \033[1;31m✗\033[0m ${_rm}（${_probe:-无响应}，已剔除）"
+                ;;
+        esac
     done
+
+    if [ ${#REGISTRY_URLS[@]} -eq 0 ]; then
+        WARN "所有镜像加速站均不可达，本次不写入 registry-mirrors，避免把 docker pull 全拖死"
+    fi
 
     DOCKER_CONFIG_FILE=''
     BACKUP_FILE=''
@@ -2255,7 +2330,7 @@ fix_docker() {
 
     if [ ! -f "$DOCKER_CONFIG_FILE" ]; then
         echo "配置文件 $DOCKER_CONFIG_FILE 不存在，创建新文件。"
-        mkdir -p "$(dirname "$DOCKER_CONFIG_FILE")" && echo "{}" > $DOCKER_CONFIG_FILE
+        mkdir -p "$(dirname "$DOCKER_CONFIG_FILE")" && echo "{}" > "$DOCKER_CONFIG_FILE"
         FILE_CREATED=true
     else
         FILE_CREATED=false
@@ -2278,7 +2353,15 @@ fix_docker() {
     fi
 
     docker rmi hello-world:latest >/dev/null 2>&1
-    if docker pull hello-world; then
+    # 这个裸 pull 也必须封顶：dockerd 没有读超时，坏 mirror 会让它永久挂住，
+    # 下面这套「失败就回滚配置」的保护会先把自己卡死，根本轮不到回滚
+    _hw_ok=0
+    if command -v timeout > /dev/null 2>&1; then
+        timeout 120 docker pull hello-world && _hw_ok=1
+    else
+        docker pull hello-world && _hw_ok=1
+    fi
+    if [ "$_hw_ok" -eq 1 ]; then
         echo -e "\033[1;32mNice！Docker下载测试成功，配置更新完成！\033[0m"
     else
         echo -e "\033[1;31m哎哟！Docker测试下载失败，恢复原配置文件...\033[0m"
@@ -2648,9 +2731,9 @@ function user_gbox() {
         fi
     fi
 
-    echo "http://$localip:5678" > $config_dir/docker_address.txt
+    echo "http://$localip:5678" > "$config_dir/docker_address.txt"
     [ ! -s $config_dir/infuse_api_key.txt ] && echo "e825ed6f7f8f44ffa0563cddaddce14d" > "$config_dir/infuse_api_key.txt"
-    [ ! -s $config_dir/emby_server.txt ] && echo "http://127.0.0.1:6908" > $config_dir/emby_server.txt
+    [ ! -s "$config_dir/emby_server.txt" ] && echo "http://127.0.0.1:6908" > "$config_dir/emby_server.txt"
 
     INFO "${Blue}哇塞！你的G-Box安装完成了！$NC"
 
@@ -3430,7 +3513,7 @@ function temp_lgkp() {
             --security-opt seccomp=unconfined \
             --rm \
             --net=host \
-            -v ${media_dir}:/media \
+            -v "${media_dir}:/media" \
             -v "${GBOX_TMP}:/download" \
             --workdir=/download \
             -e LANG=C.UTF-8 \
@@ -3467,7 +3550,7 @@ function temp_lgkp() {
             --security-opt seccomp=unconfined \
             --rm \
             --net=host \
-            -v ${media_dir}:/media \
+            -v "${media_dir}:/media" \
             -v "${GBOX_TMP}:/download" \
             --workdir=/download \
             -e LANG=C.UTF-8 \
@@ -3533,7 +3616,7 @@ emby_health_check_and_fix() {
             WARN "未自动探测到 Emby 容器。"
             read -erp "请手动输入要巡检的 Emby 容器名（按 b 返回）：" manual_name
             if [[ -z "$manual_name" || "$manual_name" =~ ^[BbQq]$ ]]; then
-                return 0
+                return $GBOX_CANCEL_SIGNAL
             fi
             if ! docker inspect "$manual_name" >/dev/null 2>&1; then
                 ERROR "未找到容器：${manual_name}"
@@ -3549,7 +3632,7 @@ emby_health_check_and_fix() {
             else
                 read -erp "按回车确认巡检 [${c_name}]，或输入其他容器名（按 b 返回）：" user_input
                 if [[ "$user_input" =~ ^[BbQq]$ ]]; then
-                    return 0
+                    return $GBOX_CANCEL_SIGNAL
                 elif [ -n "$user_input" ]; then
                     if ! docker inspect "$user_input" >/dev/null 2>&1; then
                         ERROR "未找到容器：${user_input}"
@@ -3574,7 +3657,7 @@ emby_health_check_and_fix() {
             while :; do
                 read -erp "请输入序号：" sel
                 if [[ "$sel" =~ ^[BbQq]$ ]]; then
-                    return 0
+                    return $GBOX_CANCEL_SIGNAL
                 elif [ "$sel" = "0" ]; then
                     read -erp "请输入 Emby 容器名：" manual_name
                     if [ -n "$manual_name" ] && docker inspect "$manual_name" >/dev/null 2>&1; then
@@ -4066,13 +4149,31 @@ emby_tune_49() {
         return 1
     fi
 
-    local img_tag cfg_dir
-    img_tag=$(docker inspect "$emby_name" --format '{{.Config.Image}}' 2>/dev/null)
+    local cfg_dir
     cfg_dir=$(docker exec "$emby_name" sh -c 'for d in /volume_cfg/config /config; do if [ -f "$d/config/system.xml" ]; then echo "$d"; break; fi; done' 2>/dev/null)
     if [ -z "$cfg_dir" ]; then
         ERROR "未在容器 ${emby_name} 中找到 config/system.xml（已探测 /volume_cfg/config 与 /config）。"
         return 1
     fi
+
+    # Emby 4.10 移除了 MaxLibraryDbConnections。这里读一次真实版本：
+    # 4.10+ 就把这一项标成「不适用」直接跳过，不再让用户勾了却发现写了个 Emby 不认识的字段。
+    # 版本从启动日志首行取（Emby Server Version: 4.9.0.38），取不到按 4.9 处理。
+    local emby_ver=""
+    emby_ver=$(docker exec "$emby_name" sh -c '
+        for f in "$1"/log/embyserver.txt /config/log/embyserver.txt; do
+            [ -f "$f" ] || continue
+            # 日志里是 "Emby Server Version: 4.9.0.38"；优先精确匹配，
+            # 匹配不到再退回任意 "Version: x.y.z"（老版本日志格式略有差异）
+            v=$(grep -m1 -oE "Emby Server Version: [0-9]+(\.[0-9]+)+" "$f" 2>/dev/null | head -n1)
+            [ -z "$v" ] && v=$(grep -m1 -oE "Version: [0-9]+(\.[0-9]+)+" "$f" 2>/dev/null | head -n1)
+            printf "%s" "$v" | sed "s/.*Version: //"
+            break
+        done' _ "$cfg_dir" 2>/dev/null | tr -d "\r")
+    local db_conn_na=0
+    case "$emby_ver" in
+        4.1[0-9].*|4.[2-9][0-9].*|[5-9].*|[1-9][0-9].*) db_conn_na=1 ;;   # 4.10 及以上
+    esac
 
     gbox_emby_db_targets
     local mem_mb cores
@@ -4129,7 +4230,10 @@ emby_tune_49() {
     [ -z "$ca_state" ] && ca_state="absent"
     cur+=("$ca_state")
 
+    # 当前 Emby 版本已移除的字段：既不该被勾选，也不该出现在「未达标」里
+    _et_na() { [ "$1" = "1" ] && [ "$db_conn_na" = "1" ]; }
     _et_ok_i() {
+        _et_na "$1" && return 0
         if [ "$1" = "6" ]; then
             _et_ok CoverArt "${cur[6]}"
         else
@@ -4159,11 +4263,14 @@ emby_tune_49() {
             else
                 curdisp="$(_et_disp "${cur[$i]}")${unit[$i]}"
             fi
-            if _et_ok_i "$i"; then
+            if _et_na "$i"; then
+                printf "\033[90m%d) [ ] %s   (Emby %s 已移除该字段，自动跳过)\033[0m\n" \
+                    "$n" "${label[$i]}" "$emby_ver"
+            elif _et_ok_i "$i"; then
                 printf "\033[90m%d) [%s] %s%s   (已达标)\033[0m\n" \
                     "$n" "$sc" "${label[$i]}" "$curdisp"
             else
-                printf "\033[32m%d) [%s] %s%s -> %s%s\033[0m\n" \
+                printf "\033[32m%d) [%s] %s%s -> %s\033[0m\n" \
                     "$n" "$sc" "${label[$i]}" "$curdisp" "$(_et_disp "${want[$i]}")${unit[$i]}"
             fi
             printf "\033[2m      %s\033[0m\n" "${desc[$i]}"
@@ -4184,11 +4291,11 @@ emby_tune_49() {
         echo -e "\033[32m0) 确认并重启 Emby\033[0m"
         echo "-------------------------------"
         echo -e "\033[33m提示: 输入数字(如1,2,3)切换选中状态，输入0确认并继续，q 取消\033[0m"
-        echo -e "\033[2m(容器 ${emby_name} · ${mem_mb}MB / ${cores} 核 · 建议缓存 ${GBOX_EMBY_DB_CACHE}MB、连接 ${GBOX_EMBY_DB_CONN} 条)\033[0m"
-        read -rp "请输入: " ans || { clear; return 0; }
+        echo -e "\033[2m(容器 ${emby_name} · Emby ${emby_ver:-版本未识别} · ${mem_mb}MB / ${cores} 核 · 建议缓存 ${GBOX_EMBY_DB_CACHE}MB、连接 ${GBOX_EMBY_DB_CONN} 条)\033[0m"
+        read -rp "请输入: " ans || { clear; return $GBOX_CANCEL_SIGNAL; }
 
         case "$ans" in
-            [Qq]) clear; return 0 ;;
+            [Qq]) clear; return $GBOX_CANCEL_SIGNAL ;;
             0) break ;;
         esac
 
@@ -4205,7 +4312,10 @@ emby_tune_49() {
             case "$choice" in
                 1|2|3|4|5|6|7)
                     i=$((choice - 1))
-                    if _et_ok_i "$i"; then
+                    if _et_na "$i"; then
+                        WARN "第 ${choice} 项在当前 Emby ${emby_ver} 已移除，跳过。"
+                        bad=1
+                    elif _et_ok_i "$i"; then
                         WARN "第 ${choice} 项已达标（当前 $(_et_disp "${cur[$i]}")），无需再改。"
                         bad=1
                     else
@@ -4219,6 +4329,7 @@ emby_tune_49() {
                     ;;
                 9)
                     sel=(1 1 1 1 1 1 1)
+                    _et_na 1 && sel[1]=0    # 已移除的字段不参与全选
                     ;;
                 *)
                     ERROR "序号 ${choice} 不存在，请输入 1-9。"
@@ -4242,6 +4353,8 @@ emby_tune_49() {
     local do_coverart=0
     for i in 0 1 2 3 4 5 6; do
         [ "${sel[$i]}" = "1" ] || continue
+        # 兜底：NA 项即使被外部状态置 1 也不写入，避免往 4.10 的 system.xml 里塞废弃字段
+        _et_na "$i" && continue
         if [ "$i" = "6" ]; then
             do_coverart=1
             continue
@@ -4318,20 +4431,35 @@ emby_tune_49() {
     fi
 
     # 原来只等 system.xml 存在（它本来就在，等于没等）+ sleep 5。
-    # 大库 Emby 重启后要 30~90 秒才响应 HTTP，用户此刻点播放会以为"还是很慢"。
-    # 这里改成轮询端口，最多 120 秒
-    local j ready=0
+    # 大库 Emby 重启后要 30~90 秒才响应，用户此刻点播放只会觉得"改完还是很慢"。
+    # 判定分两层：端口 listen 只说明 Kestrel 绑上了，库还没加载完照样回 503 或空响应，
+    # 所以必须拿到真实的 HTTP 200。容器里没有 curl（sh: curl: not found），
+    # 用 bash 的 /dev/tcp 手写一个 HTTP/1.0 请求读状态行；路径两种都试
+    # （带 base url 的 /emby/System/Info/Public 和不带的）。
+    _emby_http_ready() {
+        docker exec "$emby_name" bash -c '
+            for p in /emby/System/Info/Public /System/Info/Public; do
+                exec 3<>/dev/tcp/127.0.0.1/8096 2>/dev/null || continue
+                printf "GET %s HTTP/1.0\r\nHost: 127.0.0.1:8096\r\nConnection: close\r\n\r\n" "$p" >&3
+                line=""
+                read -t 3 -r -u 3 line
+                exec 3<&- 3>&-
+                case "$line" in *" 200 "*) exit 0 ;; esac
+            done
+            exit 1' >/dev/null 2>&1
+    }
+    local j ready=0 t_start=$SECONDS
     for j in $(seq 1 60); do
-        if docker exec "$emby_name" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8096' >/dev/null 2>&1; then
+        if _emby_http_ready; then
             ready=1
             break
         fi
         sleep 2
     done
     if [ "$ready" = "1" ]; then
-        INFO "Emby 已恢复响应（约 $((j * 2)) 秒）"
+        INFO "Emby 已返回 HTTP 200（用时约 $((SECONDS - t_start)) 秒）"
     else
-        WARN "Emby 120 秒内未响应 8096 端口，可能还在启动，或 HTTP 端口被改过，请稍后手动确认"
+        WARN "Emby 120 秒内未返回 HTTP 200，可能还在加载媒体库，或 8096 端口被改过；稍后到 Emby 日志确认"
     fi
 
     echo -e ""
@@ -4399,8 +4527,11 @@ LOGO
 # 回到这里给出「回主菜单 / 退出脚本」的选择。
 #
 # 约定：模块用 exit 99 表示"用户明确要退出整个脚本"，其余退出码一律当正常结束。
+# 另有 90 = "用户按 b 主动返回"，外层见到 90 直接回上级菜单，不再弹「按任意键返回」：
+# 原来取消动作也 return 0，被当成"执行成功"，于是按完 b 还要看 5 秒倒计时，跟提示不符。
 # ══════════════════════════════════════════════════════════════════════
 GBOX_EXIT_SIGNAL=99
+GBOX_CANCEL_SIGNAL=90
 
 gbx_end_prompt() {
     local _where="${1:-主菜单}"
@@ -4440,6 +4571,8 @@ gbx_run_module() {
         echo -e "${Blue}已退出脚本，再见。${NC}"
         exit 0
     fi
+    # 用户按 b 主动返回：立刻回菜单，不弹提示（他刚按的就是"返回"）
+    [ "$_rc" -eq "$GBOX_CANCEL_SIGNAL" ] && return 0
     # 成功按设定秒数自动回，失败一律停住等人看
     [ "$_rc" -eq 0 ] || _t=0
     gbx_end_prompt "主菜单" "$_t"
@@ -4455,6 +4588,8 @@ gbx_sub() {
     if [ "$_rc" -eq "$GBOX_EXIT_SIGNAL" ]; then
         exit "$GBOX_EXIT_SIGNAL"
     fi
+    # 按 b 取消：不用再拦一道「按任意键返回」，直接回上级菜单
+    [ "$_rc" -eq "$GBOX_CANCEL_SIGNAL" ] && return 0
     if [ "$_rc" -eq 0 ]; then
         gbx_end_prompt "周边功能菜单" 5
     else
@@ -4523,7 +4658,6 @@ main_menu() {
     while true; do
         clear
         st_gbox=$(setup_status "$(docker ps -a | grep -E 'ailg/g-box' | awk '{print $NF}' | head -n1)")
-        st_alist=$(setup_status "$(docker ps -a | grep -E 'ailg/alist' | awk '{print $NF}' | head -n1)")
         st_emby=$(setup_status "$(docker ps -a --format '{{.Names}}' | grep -E '^emby$' | head -n1 | xargs -I {} sh -c 'docker inspect --format "{{ range .Mounts }}{{ println .Source .Destination }}{{ end }}" {} | grep -qE "/xiaoya$ /media\b|\.img /media\.img" && echo {}')")
 
         logo
@@ -4570,7 +4704,13 @@ case $1 in
         ;;
     "temp-gbox")
         fuck_docker
-        [ -z "$2" ] && temp_gbox || temp_gbox $2
+        # 不能写成 `[ -z "$2" ] && temp_gbox || temp_gbox $2`：
+        # temp_gbox 返回非 0 时 || 分支会再拿空参数跑一遍，等于失败后重装第二次
+        if [ -z "$2" ]; then
+            temp_gbox
+        else
+            temp_gbox "$2"
+        fi
         ;;
     "3player")
         add_player

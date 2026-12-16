@@ -30,6 +30,13 @@ fi
 if [ ! -d "$GBOX_TMP" ]; then
     mkdir -p "$GBOX_TMP" 2>/dev/null || { echo "[ERROR] 无法创建临时目录：$GBOX_TMP" >&2; exit 1; }
 fi
+# 每个 install.sh 进程用独占子目录：下载落点固定写成 ${GBOX_TMP}/xy_ailg.sh 时，
+# 同一台机器上开两个终端同时安装会互相截断对方下到一半的文件，校验直接判"内容不对"
+GBOX_TMP="${GBOX_TMP}/.gbx_install_$$"
+if ! mkdir -p "$GBOX_TMP" 2>/dev/null; then
+    echo "[ERROR] 无法创建临时工作目录：$GBOX_TMP" >&2
+    exit 1
+fi
 export GBOX_TMP
 # ============================
 
@@ -96,23 +103,10 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-# 清理函数
+# 清理函数：GBOX_TMP 已是本进程独占的子目录，整目录删掉即可，
+# 不必再逐个列文件名（枚举法漏一个就留垃圾，也会误删别人的文件）
 cleanup() {
-    local temp_files=(
-        "${GBOX_TMP}/xy_ailg.sh"
-        "${GBOX_TMP}/update_meta_jf.sh"
-        "${GBOX_TMP}/share_resources.sh"
-        "${GBOX_TMP}/sync_emby_config_ailg.sh"
-        "${GBOX_TMP}/cronjob.tmp"
-        "${GBOX_TMP}/cron.log"
-        "${GBOX_TMP}/xy_utils.sh"
-        "${GBOX_TMP}/xy_sync.sh"
-        "${GBOX_TMP}/gbox_panel.py"
-    )
-    
-    for file in "${temp_files[@]}"; do
-        [ -f "$file" ] && rm -f "$file" > /dev/null 2>&1
-    done
+    [ -n "$GBOX_TMP" ] && [ -d "$GBOX_TMP" ] && rm -rf "$GBOX_TMP" >/dev/null 2>&1
 }
 
 # 注册退出清理
@@ -240,8 +234,10 @@ probe_dockerhub() {
     return 1
 }
 
-# GitHub：15 秒内把真实脚本拉到 >100KB 才算通，3 次里至少 2 次达标
+# GitHub：单次 10 秒内把真实脚本拉到 >100KB 才算通，最多试 2 次，一次成就认定直连可用
 # 只认 200；301/302 常是被劫持或运营商插页
+# 注意这里只判码和体积、不判内容（真的解析内容成本太高），
+# 万一劫持页正好压过 100KB 被放行，下载阶段的 # EOF: 标记校验会把它拦下来并换源
 probe_github() {
     local try=1 out code size
     while [ $try -le 2 ]; do
@@ -443,9 +439,13 @@ setup_docker_mirrors() {
         for m in "${cand[@]}"; do
             if [ -f "${vtmp}/$(printf '%s' "$m" | tr '/.:' '___')" ]; then
                 picked+=("$m")
-                docker rmi "${m}/library/hello-world:latest" >/dev/null 2>&1
                 [ ${#picked[@]} -ge 2 ] && break
             fi
+        done
+        # 每个候选源都拉过 hello-world，只删入选的那个会让未入选源留下垃圾镜像
+        # （镜像一旦拉到本地就跟"选没选中"无关了），所以这里统一清一遍
+        for m in "${cand[@]}"; do
+            docker rmi "${m}/library/hello-world:latest" >/dev/null 2>&1
         done
         rm -rf "$vtmp"
     else
@@ -490,6 +490,8 @@ _accel_cache_file() {
 # 测某源的下载吞吐（字节/秒）。prefix 为空 = 直连。
 # 只判断"通不通"是不够的：实测 GitHub 直连能通，但吞吐只有 30~240 KB/s，
 # 三个脚本共 300 KB 就要等十几秒甚至更久；加速站往往快一个数量级。
+# 局限：Range 只取前 64KB 算速度，不校验内容是不是脚本（劫持页也可能 200 且很快）。
+# 选错了不影响正确性 —— _dl_verify 的 # EOF: 标记会拦住并换源，代价是多跑一轮。
 _gh_probe_speed() {   # $1=源标识（D/P/加速站前缀）  $2=代理（可空）
     local prefix="$1" px="$2" url out code sp
     url="$(_src_url "$prefix")/xy_utils.sh"
@@ -700,7 +702,11 @@ _dl_verify() {
     if [ -f "${f}.rc" ]; then
         [ "$(cat "${f}.rc" 2>/dev/null)" = "0" ] || return 1
     fi
-    sed -i '1s/^\xEF\xBB\xBF//' "$f" 2>/dev/null
+    # 去 BOM：不用 `sed -i '1s/^\xEF\xBB\xBF//'` —— BSD/macOS 的 sed 不认 \x 转义，
+    # 且 -i 后必须跟备份后缀，写法一换就静默失效。od 探测 + tail 截断跨平台一致
+    if [ "$(head -c 3 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "efbbbf" ]; then
+        tail -c +4 "$f" > "${f}.nobom" 2>/dev/null && mv -f "${f}.nobom" "$f"
+    fi
     tail -c 300 "$f" 2>/dev/null | grep -q "EOF:${file}" || return 1
     case "$file" in
         "xy_ailg.sh")         grep -q "fuck_docker" "$f" ;;

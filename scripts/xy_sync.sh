@@ -374,9 +374,14 @@ function xy_emby_sync() {
             read -p "请输入 crond 表达式: " cron_expression
             cron_expression=$(echo "$cron_expression" | xargs)
 
-            if [[ ! "$cron_expression" =~ ^[0-9*,/\-]+\ [0-9*,/\-]+\ [0-9*,?\-]+\ [0-9*,/\-]+\ [0-9*,?\-]+$ ]]; then
+            # 除标准 5 字段外，还要放行：
+            #   ① @daily / @hourly / @weekly / @monthly / @yearly / @reboot 这类宏
+            #   ② MON / JAN 之类的英文名，以及 1#2（第 2 个周一）、L、W 等合法扩展
+            # 旧正则只收 [0-9*,/-]，输入 @daily 或 0 3 * * MON 会被误判成格式错误
+            if [[ ! "$cron_expression" =~ ^@[a-zA-Z]+$ ]] && \
+               [[ ! "$cron_expression" =~ ^[0-9A-Za-z*?,/#LW-]+\ [0-9A-Za-z*?,/#LW-]+\ [0-9A-Za-z*?,/#LW-]+\ [0-9A-Za-z*?,/#LW-]+\ [0-9A-Za-z*?,/#LW-]+$ ]]; then
                 echo -e "\033[31m错误: crond 表达式格式不正确. 请重新输入.\033[0m"
-                echo -e "\033[33m正确格式示例: 0 2 * * * (每天凌晨 2 点)\033[0m"
+                echo -e "\033[33m正确格式示例: 0 2 * * * (每天凌晨 2 点) / @daily / 0 3 * * MON\033[0m"
                 continue
             fi
 

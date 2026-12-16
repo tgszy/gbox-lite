@@ -5,6 +5,225 @@
 
 ---
 
+## v0.1.20
+
+第三批：低危 16 条全部处理，外加审计报告里剩下的最后一条高危（H3）。低危里 6 条有实际后果，其余是死代码、残留、垃圾镜像一类「不干净但不出事」的，按「能删就删、该清就清」一并收掉。
+
+### H3：Unraid `/boot/config/go` 可能被清空
+
+这是整个报告里唯一没动过的高危，原因倒不是难改，是它只在 Unraid 上触发（判据 `[ -f /etc/unraid-version ]`），fnOS 走的是 systemd 分支，碰不到这个文件。但公开仓库别人可能真跑在 Unraid 上，而且这个文件是整机启动脚本，改坏了不可逆。
+
+原来两行：
+
+```bash
+grep -v "mount_ailg" /boot/config/go > ${GBOX_TMP}/config.go.tmp 2>/dev/null
+mv ${GBOX_TMP}/config.go.tmp /boot/config/go
+```
+
+三个坑叠在一起：grep 失败或 `GBOX_TMP` 不可写时，`mv` 会把启动脚本覆盖成 0 字节；宽匹配 `mount_ailg` 会把**其它镜像**的自启行一起删掉；写完不校验。
+
+现在：只匹配本脚本自己写过的那种行（`^sleep 60 && .../mount_ailg "…"`），先 `cp -p` 备份，用 `cat >` 原地写（`/boot` 是 vfat，`mv` 会换 inode），写失败从备份恢复，最后一条追加也判返回值。
+
+这里有个自己踩到的坑值得记一下：第一版写的是 `if ! grep ...`，而 `grep -v` 在「所有行都被过滤掉」时退出码是 **1**，会被 `!` 判成读取失败——等于又造了一个不可达分支（和 L9 一模一样的错误）。改成先存 `go_rc` 再判：`>1` 才算出错，`0` 和 `1` 都是正常结果。
+
+四个场景都做了实测：
+
+| 场景 | 结果 |
+|---|---|
+| 旧行 + 其它行（含 `#!/bin/bash`、自定义行） | 其它行完整保留，旧行清掉，新行追加 |
+| 空文件 | 不破坏，正常追加 |
+| 只有本脚本那一行 | 清掉后追加，不留重复行 |
+| 文件不存在 | 跳过清理，直接追加 |
+
+### 同类问题：4 处 `sed -i '/mount_ailg/d'` 一刀切
+
+添加和移除自启项时，原来一律删掉**所有**含 `mount_ailg` 的行。挂两个 img 时，配置第二个就会把第一个的自启项删掉。新增 `drop_mount_line()`，按 img 路径精确匹配（双引号、单引号两种写法都覆盖），grep 出错时不动原文件。5 个用例通过：多 img 只删自己、只剩一行删完变空、无匹配内容不变、文件不存在、单引号写法。
+
+`/etc/rc.local` 的三处（新增前清理、群晖移除、rc.local 移除）和 `/boot/config/go` 的移除分支都换成了它，Unraid 移除前额外 `cp -p` 一份带时间戳的备份。
+
+### 有实际后果的六条
+
+**1. 开机自启日志里的退出码永远是 0（L6）**
+
+wrapper 里是这么写的：
+
+```bash
+/usr/bin/mount_ailg "$IMG_PATH"
+echo "=== $(date '+%Y-%m-%d %H:%M:%S') 挂载完成，退出码: $? ==="
+```
+
+同一行里的 `$(date)` 是命令替换，**bash 执行它时就已把 `$?` 改成 date 的退出码**，等 echo 展开时读到的是 0。实测（函数 `return 7`）：
+
+```
+旧写法: 08:44:57 退出码: 0
+新写法: 08:44:57 退出码: 7
+```
+
+于是 NAS 重启后 img 挂载失败，`/tmp/mount_ailg_boot.log` 里照样写「退出码: 0」，人只会往别处找。现在先 `rc=$?` 再打印。
+
+**2. 面板 `url` 命令不校验协议头（L15）**
+
+`gbox-panel url --emby emby.example.com`（漏 `https://`）会把这一串原样写进 `/data/embyurl.txt`，Emby 对外宣告的外网地址整条是错的。症状是外网能连、播放器却打不开——和内网/外网、302、播放器的所有排查方向都对得上，唯独不像「少打了七个字符」。
+
+现在落盘前规范：缺协议自动补 `https://` 并提示，`ftp://` 之类直接拒，只有 `http://` 没有主机名的也拒：
+
+```
+'emby.fnnas.xx.kg'    -> 补成 https://emby.fnnas.xx.kg
+'HTTP://A.B'          -> http://A.B        （scheme 统一小写）
+'http://localhost:8096' -> 原样通过
+'http://'             -> 拒绝：缺少有效主机名
+'ftp://x.y'           -> 拒绝：不支持 ftp://
+```
+
+**3. `temp-gbox` 失败后会重装第二遍（L7）**
+
+```bash
+[ -z "$2" ] && temp_gbox || temp_gbox $2
+```
+
+`&&...||` 不是 if/else：`temp_gbox` 返回非 0 时，`||` 右边会**拿空参数再跑一遍**。实测旧写法调用 2 次、新写法 1 次。改成显式分支。
+
+**4. 优化菜单的 printf 少一个参数（L3）**
+
+格式串 `"%d) [%s] %s%s -> %s%s\n"` 有 6 个占位符，只传 5 个参数，末尾 `%s` 恒空。属于排版错误，改掉。
+
+**5. `GBOX_API_TIMEOUT` 写错就崩栈（L16）**
+
+`int(os.environ.get("GBOX_API_TIMEOUT", "20"))` —— 写成 `20s` 直接 `ValueError` traceback。改 `_env_int()`：非整数打一行提示、回落默认，`<=0` 也回落。
+
+同批修 `_ask_bool`：原来只认字符串 `"true"`，面板返回 JSON 真布尔时走 fallback，界面显示的是猜的值。现在 bool / str / 数字 / None 都能正确取当前值。
+
+**6. 未入选的加速源留下垃圾镜像（L11）**
+
+加速源验证靠 `docker pull hello-world`。原代码在「选中」分支里才 `docker rmi`，没选中的源拉下来的镜像就留在本地了——镜像拉到本地跟选没选中无关。改为验证结束后对所有候选源统一清一遍。
+
+### 按 b 返回之后还要再看 5 秒倒计时
+
+交互提示里到处写着「按 b 返回上级菜单」，但按完 b 之后仍会弹「按任意键返回（5 秒后自动返回）」，得再等一遍。原因是取消分支也 `return 0`，外层 `gbx_sub` / `gbx_run_module` 把它当成「执行成功」，于是走成功路径的倒计时。
+
+这属于自己给自己定的约定没贯彻：脚本里本来就有 `exit 99 = 退出整个脚本`，缺的是「用户主动返回」这一档。
+
+现在加 `GBOX_CANCEL_SIGNAL=90`：凡是 b 返回、q 取消、`read` 遇 EOF 这几类「用户不想继续」的路径都返回 90，外层见到直接回上级菜单，不再弹任何提示。改了 12 处：
+
+| 位置 | 原行为 |
+|---|---|
+| `ailg_uninstall` / 卸载镜像子菜单的 `[Bb]` | `clear; return 0` → 倒计时 |
+| `manage_auto_mount` 菜单的 `[Bb]` | `break` 后落到函数末尾 `return 0` → 倒计时 |
+| 卸载子循环里的 b | `break 2` 只跳出两层 while，函数照样 `return 0` → 倒计时 |
+| `user_selecto`（周边功能菜单）的 `[Bb]` | `clear; break` → 倒计时 |
+| Emby 巡检的 3 处 b（无容器手输 / 单容器确认 / 多容器选择） | `return 0` → 倒计时 |
+| `emby_tune_49` 参数界面的 q、`read` EOF 的 4 处 | `clear; return 0` → 倒计时 |
+| `xy_utils.sh` 容器配置菜单的 `[Bb]` | `INFO 已取消修改; return 0` → 倒计时 |
+
+实测五个分支：`gbx_sub` + 按 b 不打印提示直接继续；`gbx_sub` + 正常完成仍打 5 秒倒计时；`gbx_sub` + 失败仍是 0 秒停住等人看；`gbx_run_module` + 按 b 直接回主菜单；`gbx_run_module` + 正常完成仍倒计时。行为分层没有被破坏，失败路径也不会因为这次改动变成自动跳过。
+
+### 三条网络通道的界限，被自己打破了
+
+脚本开头写着 fork patch 003：Docker 镜像只走镜像站前缀、GitHub 文件只走 GitHub 加速站、g-box 容器内的 Java 才走局域网代理。第 ① 条自己没守住。
+
+线上症状：重装 g-box 时卡在 `docker pull ailg/g-box:hostmode`，**7 分 37 秒零进展**，最后只能 Ctrl+C。实测证据：该进程 `read_bytes` / `write_bytes` 全程为 0，`/var/lib/docker/tmp` 没有下载层文件，而 `dockerd` 挂着两条到 Cloudflare IPv6 的 `ESTABLISHED`、收发队列都是 0。
+
+根因是一条完整的错位链：
+
+| 环节 | 本该如此 | 实际如此 |
+|---|---|---|
+| install.sh 测速 | 挑出可用源写 `docker_mirrors.txt` | 写了，也传了 `skip_choose_mirror=Y` |
+| `docker_pull()` | 读该文件，拼 `<镜像站>/<repo:tag>` | **`skip_choose_mirror=Y` 直接走了 else 分支，裸 `docker pull "${1}"`** |
+| 裸 pull 的加速来源 | — | daemon.json 的 `registry-mirrors` |
+| 那份列表怎么来的 | 应该只含活着的站 | `fix_docker()` 把 `GBOX_DOCKER_MIRRORS` **5 个原样全量写入**，没测活 |
+| 后果 | — | 撞上 `fresno.xyz`（空回复）/ `dockerhub.anzu.vip`（超时），而 dockerd 的 Go HTTP client **不设读超时** → 永久挂住 |
+
+install.sh 认真测出来的源一次没用上，主脚本反而把命交给了一份没测活、且和「候选池」不同来源的列表。三处都改了：
+
+**1. `docker_pull()` 取消裸拉分支**（`xy_utils.sh`）。`skip_choose_mirror=Y` 现在只表示「不必再交互选源」，不再表示「不用拼前缀」。两条路径都从 `docker_mirrors.txt` 取源，拼 `<镜像站>/<repo:tag>`，每个源 `timeout 300` 封顶。只有源文件真的不存在时才直连兜底，且同样封顶。顺带每轮清空 `tempfile`，避免上一轮的 `Digest` 残留把失败误判成成功；`docker pull` 加 `2>&1`，卡住时能看到卡在哪一层。
+
+**2. `fix_docker()` 落盘前先测活**（`xy_ailg.sh`）。写 `registry-mirrors` 前逐个 `curl --head https://<站>/v2/`，`--connect-timeout 4 --max-time 8`，只认 200/401/302/403，其余（5xx/404/000）当场剔除并打印。全挂就不写，宁可不管也不埋雷。
+
+**3. `fix_docker()` 的 `docker pull hello-world` 自检加 `timeout 120`。** 这里原本是「拉不通就回滚配置文件」的保护，但那个裸 pull 没有超时——坏 mirror 会先把它自己挂死，等到用户放弃，回滚永远执行不到。这大概就是线上 daemon.json 里一直留着 5 个源、其中两个早已失效的原因。
+
+验证：`docker_pull` 四条路径（有源成功 / 无源直连 / 无源报错 / 全部失败换源）逐一跑过，调用记录确认**没有任何一次是裸 `docker pull`**；测活段用实测的 5 个站状态模拟，`docker.1ms.run`(401)、`hub.rat.dev`(302)、`docker.adysec.com`(200) 入选，`fresno.xyz` 与 `dockerhub.anzu.vip` 被剔除，全挂场景返回空列表并告警。
+
+### Emby 版本前瞻与重启判定（M9 / M8）
+
+**M9：4.10 会静默失效的字段，现在按版本自动跳过**
+
+`MaxLibraryDbConnections` 在 Emby 4.10 已被移除。原来只是在注释里写一句「仅 4.9」——明年升到 4.10 就是又一次静默失效：界面照样勾、照样写，Emby 根本不认这个字段。
+
+现在进优化菜单时先读一次真实版本（容器内启动日志里的 `Emby Server Version: 4.9.0.38`，读不到再退回任意 `Version: x.y.z`，都读不到按 4.9 处理），4.10 及以上就把这一项显示成灰色不可选：
+
+```
+2) [ ] 库连接数          (Emby 4.10.2.0 已移除该字段，自动跳过)
+```
+
+输入 `2` 会被拒绝并提示跳过，`9 全选`也不会把这一项带上，写入阶段另有兜底 `_et_na "$i" && continue`。界面底部那行同时显示探测到的版本。
+
+版本判定实测 9 个输入：`4.9.0.38` / `4.9.1.0` 适用；`4.10.0.0` / `4.10.4` / `4.11.1` / `5.0.0` / `10.0.1` 不适用；空值和 `unknown` 按 4.9 处理。
+
+**M8：等「端口通」不够，要等到 HTTP 200**
+
+上一版把 `sleep 5` 换成了端口轮询，但端口 listen 只说明 Kestrel 绑上了监听，库还没加载完照样回 503 或空响应——用户这时点播放，看到的依然是「改完还是很慢」。
+
+容器里没有 curl（`sh: curl: not found`），所以用 bash 的 `/dev/tcp` 手写一个 HTTP/1.0 请求读响应状态行，`/emby/System/Info/Public` 和 `/System/Info/Public` 两个路径都试，`read -t 3` 防止连上却无响应时挂死。三种场景实测：
+
+| 对端 | 判定 |
+|---|---|
+| 返回 `200` | ready，立刻结束等待 |
+| 返回 `503` | 不 ready，继续等 |
+| 端口无监听 | 不 ready，继续等 |
+
+总超时仍是 120 秒；超时提示改成「可能还在加载媒体库，或 8096 端口被改过」，并提示去看 Emby 日志。
+
+### 一并清理的七条
+
+| 编号 | 内容 | 处理 |
+|---|---|---|
+| L4 | `entrypoint_mount`、`host_ip`、`st_alist`、`img_tag` 四个变量只赋值从不使用 | 删除。（`wait_i`/`wait_j` 是 for 循环变量，审计这条算误报，保留） |
+| L5 | 扩容流程里一行调试残留 `echo "$local_size $remote_size ..."` | 删除 |
+| L9 | `local_config_size=""` 分支不可达（外层已保证那个文件存在） | 连带 `elif` 一起简化为 if/else |
+| L10 | `sed -i '1s/^\xEF\xBB\xBF//'` 是 GNU 专有写法，BSD/macOS 的 sed 不认 `\x`，且 `-i` 语义不同 | 改 `od` 探测 + `tail -c +4` 截断，与 `pack.sh` 的 BOM 检测统一。实测 `efbbbf` 开头被正确剥掉、无 BOM 文件不受影响 |
+| L12 | 下载落点写死 `${GBOX_TMP}/xy_ailg.sh`，同机开两个终端装会互相截断 | `GBOX_TMP` 改为进程私有子目录 `${GBOX_TMP}/.gbx_install_$$`，`cleanup` 从「逐个文件枚举」改成整目录 `rm -rf`（枚举法漏一个就留垃圾）。并行实测两进程各拿各的目录，父目录不受影响 |
+| L13 | `probe_github` 的注释写「15 秒 / 3 次里 2 次」，代码实际是 `--max-time 10` / 2 次里 1 次；且探测只看码和体积不验内容 | 只改注释：把真实参数写对，并说明「万一劫持页压过 100KB 被放行，下载阶段的 `# EOF:` 校验会拦住并换源」。探测逻辑不动 |
+| L14 | cron 正则只收 `[0-9*,/-]`，写 `@daily`、`0 3 * * MON` 一律被判格式错误 | 放行 `@daily`/`@reboot` 等宏和 `MON`/`JAN`/`1#2`/`L`/`W`。实测 10 个用例：合法 7 条全过，`0 2 * *`（少一列）、`abc`、`@daily extra`、空串全部拒绝 |
+
+### M16 尾巴：tmpfs 挂载在重建时丢失
+
+`.Source // empty` 已经修过了（不然会重建成 `-v null:/run`），但 tmpfs 类型的 Mount 没有 `Source`，空串被 `[ -n "$source" ]` 跳过 —— 结果是**这个挂载在重建后凭空消失**。补了 `--tmpfs` 分支。三种挂载实测：
+
+```
+bind   /vol1/data -> -v /vol1/data:/data
+tmpfs  /run       -> --tmpfs /run          （原来直接丢）
+volume abc        -> -v /var/lib/docker/volumes/abc/_data:/cfg
+```
+
+### L8：一批未加引号的路径
+
+`> $config_dir/xxx.txt`、`-v $target_dir:/image` 这类写法，路径含空格时会被拆成多个参数。已给 7 处重定向和 6 处 `-v` 加上引号。
+
+还剩 `ailg_mount_params` / `config_mount_params` 两个「拼字符串再展开」的变量没动 —— 靠加转义引号是无效的（bash 展开后引号不再生效），要改就得整套换数组，属于 H10 同一类改法，这轮没做。
+
+### 验证
+
+`bash -n` 四个脚本全过、`py_compile` 通过、5 个脚本的 `# EOF:` 标记仍在（新版安装器的校验依赖它）。每条都有对应用例：
+
+- **H3**：四个场景（正常文件 / 空文件 / 只有本脚本那行 / 文件不存在）逐一跑过
+- **`drop_mount_line`**：5 个用例（多 img 只删自己、只剩一行删完变空、无匹配内容不变、文件不存在、单引号写法）
+- **tmpfs**：bind / tmpfs / 命名卷三种挂载重建结果正确
+- **M9 版本判定**：9 个版本号输入，4.9.x 适用、4.10+ 不适用、空值按 4.9；版本提取用真实日志格式（含 BOM）试过三种文件
+- **M8 就绪判定**：本地起 HTTP 服务模拟 200 / 503 / 端口无监听三种对端，判定分别为 ready / 不 ready / 不 ready
+- **按 b 返回**：`gbx_sub` / `gbx_run_module` × 取消 / 正常 / 失败 五个组合逐一验证
+- **L3**：格式串占位符 5 个 / 参数 5 个
+- **L6**：`return 7` 的对照实验，新写法保住 7
+- **L7**：计数器证明旧写法跑 2 次、新写法 1 次
+- **L10**：BOM 文件首字节 `efbbbf` → `23212f`（`#!/`）
+- **L12**：两个 PID 并行，目录互不干扰，cleanup 只删自己的
+- **L14**：10 条 cron 用例
+- **L15**：9 条 URL 用例
+- **L16**：`20s` / ` 30 ` / `-5` / 未设 四种输入；`_ask_bool` 六种当前值类型
+
+脚本合计 6 个文件、10179 行、约 420 KB。
+
+---
+
 ## v0.1.19
 
 第二批：Emby 优化项的字段名、播放器补丁的幂等、去掉 eval，以及中危里会真出事的几条。
@@ -72,7 +291,7 @@
 | M15 | `local auto_images=($(...))` | 未加引号按空格拆分路径，同时吞掉函数返回码 |
 | M6 | `get_config_path >/dev/null 2>&1` | 把交互提示一起吞掉，用户面对「卡住」 |
 
-另外把「Emby 建议优化」改完后的等待从 `sleep 5` 换成端口轮询：原来只等 `system.xml` 存在（它本来就在，等于没等），大库 Emby 要 30~90 秒才响应 HTTP，用户此刻点播放会以为「还是很慢」。现在最多等 120 秒，超时会明确告知。
+另外把「Emby 建议优化」改完后的等待从 `sleep 5` 换成端口轮询：原来只等 `system.xml` 存在（它本来就在，等于没等），大库 Emby 要 30~90 秒才响应 HTTP，用户此刻点播放会以为「还是很慢」。现在最多等 120 秒，超时会明确告知。（v0.1.20 又把这层判定从「端口通」收紧为「HTTP 200」）
 
 ### 顺手清的
 

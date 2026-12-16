@@ -29,6 +29,7 @@
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -37,7 +38,20 @@ import urllib.request
 BASE = os.environ.get("GBOX_API", "http://127.0.0.1:4567").rstrip("/")
 USER = os.environ.get("GBOX_PANEL_USER", "admin")
 PASS = os.environ.get("GBOX_PANEL_PASS", "admin")
-TIMEOUT = int(os.environ.get("GBOX_API_TIMEOUT", "20"))
+def _env_int(name, default):
+    """读整型环境变量。写成 '20s'、'abc' 这类值时用默认值兜住，而不是抛 ValueError 崩栈。"""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        v = int(str(raw).strip())
+    except (TypeError, ValueError):
+        print(f"  ! 环境变量 {name}={raw!r} 不是整数，已按默认值 {default} 处理", file=sys.stderr)
+        return default
+    return v if v > 0 else default
+
+
+TIMEOUT = _env_int("GBOX_API_TIMEOUT", 20)
 
 TOKEN = ""
 
@@ -235,6 +249,34 @@ def cmd_account_save(opts):
     return 1
 
 
+def _norm_url(label, url):
+    """落盘前规范化外网地址，返回 (url, 错误)。
+
+    协议头必须校验：写成 emby.example.com（漏掉 https://）时，原实现会把它原样写进
+    /data/embyurl.txt，Emby 对外宣告的地址整条就是错的，现象和内网/外网播放异常一模一样，
+    极难往这上面想。
+    """
+    u = (url or "").strip()
+    if not u:
+        return None, "地址为空"
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.\-]*)://", u)
+    if not m:
+        u = "https://" + u
+        print(f"  ! {label} 地址缺少协议头，已按 https 处理：{u}")
+        m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.\-]*)://", u)
+    scheme = m.group(1).lower()
+    if scheme not in ("http", "https"):
+        return None, f"不支持 {scheme}://，只支持 http 或 https"
+    rest = u[m.end():]
+    host = rest.split("/")[0]
+    hostname = host.split("@")[-1].split(":")[0]
+    # 必须是带点的主机名 / IP / localhost，光写 http:// 或 https:/// 一律拒绝
+    if not hostname or ("." not in hostname and hostname != "localhost"):
+        return None, "缺少有效主机名"
+    path = rest[len(host):].rstrip("/")
+    return f"{scheme}://{host}{path}", None
+
+
 def cmd_url(opts):
     """更新外网访问地址。面板的做法是 update-url 写文件 + run-script 刷配置。"""
     if not need_login():
@@ -248,12 +290,18 @@ def cmd_url(opts):
         return None
 
     jobs = []
-    if opt("--emby"):
-        jobs.append(("Emby", opt("--emby"), "/data/embyurl.txt"))
-    if opt("--alist"):
-        jobs.append(("Alist", opt("--alist"), "/data/alisturl.txt"))
-    if opt("--jellyfin"):
-        jobs.append(("Jellyfin", opt("--jellyfin"), "/data/jellyfinurl.txt"))
+    for flag, label, path in (("--emby", "Emby", "/data/embyurl.txt"),
+                              ("--alist", "Alist", "/data/alisturl.txt"),
+                              ("--jellyfin", "Jellyfin", "/data/jellyfinurl.txt")):
+        raw = opt(flag)
+        if raw is None:
+            continue
+        u, err = _norm_url(label, raw)
+        if err:
+            print(f"  ✗ {label} 地址不合法（{err}）：{raw}")
+            return 1
+        jobs.append((label, u, path))
+
     if not jobs:
         print("用法: url --emby URL [--alist URL] [--jellyfin URL]")
         return 1
@@ -319,7 +367,16 @@ def _readline(prompt):
 
 def _ask_bool(label, cur_raw, fallback):
     """是/否项。显示当前值作默认，回车保持不变。"""
-    cur = (cur_raw == "true") if isinstance(cur_raw, str) else fallback
+    # 面板返回的可能是 JSON 布尔 true/false，也可能是字符串 "true"/"false"：
+    # 只判 isinstance(str) 时，真布尔值会走 fallback，界面上显示的是猜测值而不是真实值
+    if isinstance(cur_raw, bool):
+        cur = cur_raw
+    elif isinstance(cur_raw, str):
+        cur = cur_raw.strip().lower() in ("true", "1", "yes", "是", "开")
+    elif isinstance(cur_raw, (int, float)):
+        cur = bool(cur_raw)
+    else:
+        cur = fallback
     ans = _readline(f"  {label:<28}[{'Y/n' if cur else 'y/N'}] ")
     if ans is None:
         raise KeyboardInterrupt

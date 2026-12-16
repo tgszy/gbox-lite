@@ -499,95 +499,102 @@ check_loop_support() {
 
 function docker_pull() {
     [ -z "${config_dir}" ] && get_config_path
-    
-    if ! [[ "$skip_choose_mirror" == [Yy] ]]; then
-        mirrors=()
-        INFO "正在从${config_dir}/docker_mirrors.txt文件获取代理点配置……"
-        if [ -f "${config_dir}/docker_mirrors.txt" ]; then
-            while IFS= read -r line; do
-                [ -n "$line" ] && mirrors+=("$line")
-            done < "${config_dir}/docker_mirrors.txt"
+
+    # ============ 通道 ① 的界限：Docker 镜像只走「镜像站前缀」 ============
+    # 不论是本脚本现场测速，还是 install.sh 已经选好源（skip_choose_mirror=Y），
+    # 都从 <配置目录>/docker_mirrors.txt 取源，拼 <镜像站>/<repo:tag> 去拉。
+    #
+    # 绝不能再退化成裸 docker pull：那等于把加速权交给 daemon 的 registry-mirrors，
+    # 而那份列表是 fix_docker() 用 GBOX_DOCKER_MIRRORS 全量写进去的，与 docker_mirrors.txt
+    # 不同源、也没测活，里面还躺着早已失效的站。更致命的是裸拉没有超时 ——
+    # dockerd 的 Go HTTP client 不设读超时，撞上只建连不回包的站就会永久挂住
+    # （线上实测：7 分 37 秒、read_bytes 全程为 0，最后只能 Ctrl+C）。
+    mirrors=()
+    if [ -f "${config_dir}/docker_mirrors.txt" ]; then
+        while IFS= read -r line; do
+            [ -n "$line" ] && mirrors+=("$line")
+        done < "${config_dir}/docker_mirrors.txt"
+    fi
+
+    if [ ${#mirrors[@]} -eq 0 ]; then
+        if [[ "$skip_choose_mirror" == [Yy] ]]; then
+            # install.sh 声称源已选好、文件却不在：直连兜底，但必须封顶
+            WARN "未找到 ${config_dir}/docker_mirrors.txt，改用直连拉取（单源最多等 300 秒）"
+            mirrors=("docker.io")
         else
             ERROR "${config_dir}/docker_mirrors.txt 文件不存在！"
             return 1
         fi
-        
-        if command -v mktemp > /dev/null 2>&1; then
-            tempfile=$(mktemp)
-        else
-            tempfile="${GBOX_TMP}/docker_pull_$$.tmp"
-            touch "$tempfile"
-        fi
-        
-        for mirror in "${mirrors[@]}"; do
-            INFO "正在从${mirror}代理点为您下载镜像：${1}"
-            
-            if command -v timeout > /dev/null 2>&1; then
-                timeout 300 docker pull "${mirror}/${1}" | tee "$tempfile"
-            else
-                (docker pull "${mirror}/${1}" 2>&1 | tee "$tempfile") &
-                pull_pid=$!
-                
-                wait_time=0
-                while kill -0 $pull_pid 2>/dev/null && [ $wait_time -lt 200 ]; do
-                    sleep 5
-                    wait_time=$((wait_time + 5))
-                done
-                
-                if [ $wait_time -ge 200 ]; then
-                    kill $pull_pid 2>/dev/null
-                    wait $pull_pid 2>/dev/null
-                    WARN "下载超时，正在尝试下一个镜像源..."
-                    continue
-                fi
-            fi
-            
-            local_sha=$(grep 'Digest: sha256' "$tempfile" | awk -F':' '{print $3}')
-            
-            if [ -n "${local_sha}" ]; then
-                INFO "${1} 镜像拉取成功！"
-                if [ -f "${config_dir}/ailg_sha.txt" ]; then
-                    sed -i "\#${1}#d" "${config_dir}/ailg_sha.txt"
-                fi
-                echo "${1} ${local_sha}" >> "${config_dir}/ailg_sha.txt"
-                
-                [[ "${mirror}" == "docker.io" ]] && rm -f "$tempfile" && return 0
-                
-                if [ "${mirror}/${1}" != "${1}" ]; then
-                    docker tag "${mirror}/${1}" "${1}" && docker rmi "${mirror}/${1}"
-                fi
-                
-                rm -f "$tempfile"
-                return 0
-            else
-                WARN "${1} 从 ${mirror} 拉取失败，正在尝试下一个镜像源..."
-            fi
-        done
-        
-        rm -f "$tempfile"        
-        ERROR "已尝试所有镜像源，均无法拉取 ${1}，请检查网络后再试！"
-        WARN "如需重新测速选择代理，请删除 ${config_dir}/docker_mirrors.txt 文件后重新运行脚本！"
-        return 1
+    elif [[ "$skip_choose_mirror" == [Yy] ]]; then
+        INFO "使用已选定的镜像代理：${mirrors[*]}"
     else
-        INFO "正在从官方源拉取镜像：${1}"
+        INFO "正在从${config_dir}/docker_mirrors.txt文件获取代理点配置……"
+    fi
+
+    if command -v mktemp > /dev/null 2>&1; then
+        tempfile=$(mktemp)
+    else
         tempfile="${GBOX_TMP}/docker_pull_$$.tmp"
-        
-        docker pull "${1}" | tee "$tempfile"
+        touch "$tempfile"
+    fi
+
+    for mirror in "${mirrors[@]}"; do
+        if [[ "${mirror}" == "docker.io" ]]; then
+            INFO "正在直连拉取镜像：${1}（单次最多等 300 秒）"
+        else
+            INFO "正在从${mirror}代理点为您下载镜像：${1}"
+        fi
+
+        # 每轮先清空，避免上一轮的 Digest 残留把失败误判成成功
+        : > "$tempfile"
+
+        if command -v timeout > /dev/null 2>&1; then
+            # 2>&1 是为了把 dockerd 的报错也落进 tempfile，卡住时能看出卡在哪一层
+            timeout 300 docker pull "${mirror}/${1}" 2>&1 | tee "$tempfile"
+        else
+            (docker pull "${mirror}/${1}" 2>&1 | tee "$tempfile") &
+            pull_pid=$!
+
+            wait_time=0
+            while kill -0 $pull_pid 2>/dev/null && [ $wait_time -lt 200 ]; do
+                sleep 5
+                wait_time=$((wait_time + 5))
+            done
+
+            if [ $wait_time -ge 200 ]; then
+                kill $pull_pid 2>/dev/null
+                wait $pull_pid 2>/dev/null
+                WARN "下载超时，正在尝试下一个镜像源..."
+                continue
+            fi
+        fi
+
         local_sha=$(grep 'Digest: sha256' "$tempfile" | awk -F':' '{print $3}')
-        rm -f "$tempfile"
-        
+
         if [ -n "${local_sha}" ]; then
             INFO "${1} 镜像拉取成功！"
             if [ -f "${config_dir}/ailg_sha.txt" ]; then
                 sed -i "\#${1}#d" "${config_dir}/ailg_sha.txt"
             fi
             echo "${1} ${local_sha}" >> "${config_dir}/ailg_sha.txt"
+
+            [[ "${mirror}" == "docker.io" ]] && rm -f "$tempfile" && return 0
+
+            if [ "${mirror}/${1}" != "${1}" ]; then
+                docker tag "${mirror}/${1}" "${1}" && docker rmi "${mirror}/${1}"
+            fi
+
+            rm -f "$tempfile"
             return 0
         else
-            ERROR "${1} 镜像拉取失败！"
-            return 1
+            WARN "${1} 从 ${mirror} 拉取失败，正在尝试下一个镜像源..."
         fi
-    fi
+    done
+
+    rm -f "$tempfile"
+    ERROR "已尝试所有镜像源，均无法拉取 ${1}，请检查网络后再试！"
+    WARN "如需重新测速选择代理，请删除 ${config_dir}/docker_mirrors.txt 文件后重新运行脚本！"
+    return 1
 }
 
 update_ailg() {
@@ -814,7 +821,12 @@ restore_containers() {
             type=$(echo "$mount" | jq -r '.Type // empty')
             vol_name=$(echo "$mount" | jq -r '.Name // empty')
             
-            if [ "$type" != "volume" ] || [ -n "$vol_name" ]; then
+            # tmpfs 挂载（如 --tmpfs /run）没有 Source，`.Source // empty` 会给空串，
+            # 原来会被后面 `[ -n "$source" ]` 直接跳过，重建后这个挂载就凭空消失了。
+            # 更早的写法是 jq -r 不带 //empty，拿到字符串 "null" 非空 → 重建成 -v null:/run 直接失败
+            if [ "$type" = "tmpfs" ]; then
+                [ -n "$destination" ] && cmd+=(--tmpfs "$destination")
+            elif [ "$type" != "volume" ] || [ -n "$vol_name" ]; then
                 if [[ "$source" != *"@docker/volumes"* ]]; then
                     [ -n "$source" ] && [ -n "$destination" ] && cmd+=(-v "$source:$destination")
                 fi
@@ -2406,7 +2418,8 @@ modify_config_menu() {
                 ;;
             [Bb])
                 INFO "已取消修改"
-                return 0
+                # 90 = 用户主动返回，外层 gbx_sub 见到就直接回上级菜单，不再弹「按任意键返回」
+                return ${GBOX_CANCEL_SIGNAL:-90}
                 ;;
             *)
                 ERROR "无效的选择！"
