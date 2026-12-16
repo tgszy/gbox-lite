@@ -201,6 +201,44 @@ volume abc        -> -v /var/lib/docker/volumes/abc/_data:/cfg
 
 还剩 `ailg_mount_params` / `config_mount_params` 两个「拼字符串再展开」的变量没动 —— 靠加转义引号是无效的（bash 展开后引号不再生效），要改就得整套换数组，属于 H10 同一类改法，这轮没做。
 
+### `no_proxy` 只放行阿里云盘，115 的 API 与 CDN 全被丢给代理
+
+镜像里的 `/entrypoint.sh` 是这一段：
+
+```sh
+if [ -f /data/proxy.txt ]; then
+  proxy_url=$(head -n1 /data/proxy.txt)
+  export HTTP_PROXY=$proxy_url
+  export HTTPS_PROXY=$proxy_url
+  export no_proxy="*.aliyundrive.com"     # ← 裸赋值，整体覆盖
+fi
+```
+
+三件事叠起来：`no_proxy` 只放行阿里云盘；它是**硬赋值**不是 `${no_proxy:-…}`，所以 `docker run -e no_proxy=…` 传进去会被这行盖掉；而它外面裹着 `if [ -f /data/proxy.txt ]`，配了代理才生效，没配代理反而一切正常——所以这个问题只在「配了局域网代理」的机器上出现。
+
+后果是 alist 向 115 换直链时全程走代理。实测（NAS 192.168.0.111，代理 `192.168.0.111:20171`）：
+
+| 路径 | TTFB | 速度 |
+|---|---|---|
+| 115 CDN 直连 | 0.30 ～ 1.04 s | 3.3 ～ 3.6 MB/s |
+| 115 CDN 走代理 | 3.25 ～ 5.68 s | 1.0 ～ 1.5 MB/s |
+
+顺带把 115 的 API 也测了，直连本来就是通的：`115.com` 200/0.80s、`proapi.115.com` 200/0.25s、`webapi.115.com` 405（通，只是方法不对）。
+
+处理是新增 `patch_entrypoint_noproxy()`，在 `docker run` 之后调用：
+
+- **幂等**：先读 `no_proxy` 那行，已含 `115cdn.net` 就直接返回
+- **失败降级**：找不到那行（镜像改版）只 WARN，不硬塞
+- **备份**：容器内留 `/entrypoint.sh.orig`，改好的整份另存到 `$config_dir/entrypoint.sh.fixed`
+- **必须重启**：entrypoint 只在容器启动时读一次，改完不 restart 等于没改
+- `temp_gbox` 重建容器的路径也调一次
+
+这里要说清方向：`no_proxy` 是**白名单直连**，列进去的域名根本不经过代理。所以这条改动是**减少**对代理的依赖——代理挂掉、或者代理没有 115 的分流规则，都不再影响 115；反过来，把 115 留在代理里才是把播放链挂在一个外部环节上。
+
+效果：alist 取链的首次耗时 **9.9~13.0 s → 4.8~8.0 s**（二次仍为 1 ms 级）。没根治，剩下的是 115 驱动自己的 `download_cooldown_a=300 / b=250 / c=200`，那是防封号参数，不动。
+
+同时把 `_build_java_proxy_opts()` 的 `nonProxyHosts` 补上 `*.115cdn.net` —— `*.115.com` 盖不住 `cdnfhnfile.115cdn.net`，是两个域。
+
 ### 验证
 
 `bash -n` 四个脚本全过、`py_compile` 通过、5 个脚本的 `# EOF:` 标记仍在（新版安装器的校验依赖它）。每条都有对应用例：
@@ -219,8 +257,9 @@ volume abc        -> -v /var/lib/docker/volumes/abc/_data:/cfg
 - **L14**：10 条 cron 用例
 - **L15**：9 条 URL 用例
 - **L16**：`20s` / ` 30 ` / `-5` / 未设 四种输入；`_ask_bool` 六种当前值类型
+- **`no_proxy` 补丁**：真机跑过替换 → restart → 读 `alist` 进程 `/proc/<pid>/environ` 确认 `no_proxy=*.aliyundrive.com,*.115.com,*.115cdn.net`；幂等分支、找不到 `no_proxy` 行时的降级分支各自验证
 
-脚本合计 6 个文件、10179 行、约 420 KB。
+脚本合计 6 个文件、10266 行、约 427 KB。
 
 ---
 

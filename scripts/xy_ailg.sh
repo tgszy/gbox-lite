@@ -2719,6 +2719,10 @@ function user_gbox() {
         $extra_volumes \
         ailg/g-box:hostmode
 
+    # 镜像的 entrypoint 只放行阿里云盘，115 的 API/CDN 会被丢给代理，
+    # 装完立刻补上并重启（v0.1.20）
+    patch_entrypoint_noproxy g-box
+
     if command -v ip &> /dev/null; then
         localip=$(ip route get 223.5.5.5 2>/dev/null | grep -oE 'src [0-9.]+' | grep -oE '[0-9.]+' | head -1)
     fi
@@ -2768,8 +2772,9 @@ function user_gbox() {
 #    （旧注释写"busybox wget 只认小写、https 会被回 503"，那是把别处的 wget
 #      经验错套到这条链上——这里根本没有 wget。）
 #
-#    注意 entrypoint 里的 no_proxy="*.aliyundrive.com" 是整体覆盖，
-#    不含 127.0.0.1 / 192.168.*，容器内访问本机地址也会被丢给代理。
+#    注意 entrypoint 里的 no_proxy 是整体覆盖，v0.1.20 起由 patch_entrypoint_noproxy()
+#    在启动后改成 "*.aliyundrive.com,*.115.com,*.115cdn.net"；仍不含 127.0.0.1 / 192.168.*，
+#    容器内访问本机地址照样会被丢给代理。
 #    当前 download_url.txt 指向的 127.0.0.1:81 没有监听，第一轮必然失败再回退：
 #    有代理时只多花不到 1 秒，没代理时这里就是一段白等。
 #
@@ -2937,8 +2942,88 @@ _build_java_proxy_opts() {
     [ -z "$host" ] && return 0
 
     # nonProxyHosts 不支持 CIDR，只能用 * 通配；本机与内网段全部直连
-    local nph="localhost|127.*|0.0.0.0|10.*|172.*|192.168.*|*.aliyundrive.com|*.115.com|*.xiaoya.pro|*.fnnas.xx.kg"
+    # *.115cdn.net 与 *.115.com 是两个域，115 的 CDN 直链在 cdnfhnfile.115cdn.net 下，
+    # 只写 *.115.com 盖不住（v0.1.20 补）
+    local nph="localhost|127.*|0.0.0.0|10.*|172.*|192.168.*|*.aliyundrive.com|*.115.com|*.115cdn.net|*.xiaoya.pro|*.fnnas.xx.kg"
     echo "-Dhttp.proxyHost=${host} -Dhttp.proxyPort=${port} -Dhttps.proxyHost=${host} -Dhttps.proxyPort=${port} -Dhttp.nonProxyHosts=${nph}"
+}
+
+# ── 给容器 entrypoint 的 no_proxy 补 115（v0.1.20 新增）──────────────────────
+# 镜像里的 /entrypoint.sh 是硬赋值，不是默认值写法：
+#     if [ -f /data/proxy.txt ]; then
+#         proxy_url=$(head -n1 /data/proxy.txt)
+#         export HTTP_PROXY=$proxy_url
+#         export HTTPS_PROXY=$proxy_url
+#         export no_proxy="*.aliyundrive.com"     # ← 整体覆盖
+#     fi
+# 因为带了 `if` 且是裸赋值，`docker run -e no_proxy=...` 传进去会被这行盖掉，
+# 只能改文件本身。它只放行阿里云盘，115 的 API 与 CDN 全部被丢给 HTTP_PROXY。
+#
+# 实测（NAS 192.168.0.111，代理 192.168.0.111:20171）：
+#   115 取链首次（alist 5678 /d/ 第一次请求）  补丁前 9.9~13.0s → 补丁后 4.8~8.0s
+#   115 CDN 直连 3.3~3.6MB/s，走代理 1.0~1.5MB/s（慢约 3 倍，TTFB 慢 3~19 倍）
+#   115 API 本身：115.com 200/0.80s、proapi.115.com 200/0.25s，直连全通
+#
+# 这是"白名单直连"：列进去的域名根本不经过代理，代理挂掉也不影响它们。
+# 所以这条补丁是**减少**对代理的依赖，不是增加——代理不通或没有分流规则时更稳，
+# 而不是更容易坏。
+#
+# 注意：entrypoint 只在容器启动时读一次，改完必须 restart 才生效。
+# ──────────────────────────────────────────────────────────────────────────
+GBOX_NOPROXY_ADD="*.115.com,*.115cdn.net"
+
+patch_entrypoint_noproxy() {   # $1=容器名（默认 g-box）
+    local c="${1:-g-box}"
+    local line
+
+    # 容器没在跑就没法 exec，直接跳过（容器重建后下次启动会再调）
+    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$c"; then
+        WARN "容器 ${c} 未运行，跳过 entrypoint no_proxy 补丁"
+        return 1
+    fi
+
+    line=$(docker exec "$c" sh -c 'grep -m1 "export no_proxy=" /entrypoint.sh' 2>/dev/null)
+    if [ -z "$line" ]; then
+        # 镜像改版后这行没了，不硬塞，免得改坏入口脚本
+        WARN "entrypoint.sh 里找不到 no_proxy 行，跳过补丁（镜像可能已改版）"
+        return 1
+    fi
+
+    case "$line" in
+        *115cdn.net*)
+            INFO "entrypoint 的 no_proxy 已包含 115，无需补丁"
+            return 0
+            ;;
+    esac
+
+    # 保留一份原始文件，便于对照和回滚
+    docker exec "$c" cp -n /entrypoint.sh /entrypoint.sh.orig >/dev/null 2>&1
+
+    if docker exec "$c" sed -i \
+            's|export no_proxy="\*\.aliyundrive\.com"|export no_proxy="*.aliyundrive.com,*.115.com,*.115cdn.net"|' \
+            /entrypoint.sh >/dev/null 2>&1 \
+        && docker exec "$c" sh -c 'grep -q "115cdn.net" /entrypoint.sh' 2>/dev/null; then
+        INFO "已为 entrypoint 的 no_proxy 补上 115：${GBOX_NOPROXY_ADD}"
+    else
+        WARN "entrypoint 的 no_proxy 补丁失败，容器继续用原来的配置（不影响主流程）"
+        return 1
+    fi
+
+    # 存一份到宿主配置目录，重装后 docker cp 回去即可恢复
+    if [ -n "${config_dir:-}" ] && [ -d "$config_dir" ]; then
+        docker cp "$c:/entrypoint.sh" "$config_dir/entrypoint.sh.fixed" >/dev/null 2>&1 \
+            && INFO "已备份到 ${config_dir}/entrypoint.sh.fixed"
+    fi
+
+    # entrypoint 只在启动时读一次，不重启等于没改
+    INFO "重启 ${c} 使 no_proxy 生效……"
+    if docker restart "$c" >/dev/null 2>&1; then
+        INFO "容器已重启，no_proxy 生效"
+    else
+        WARN "容器重启失败，请手动执行 docker restart ${c}"
+        return 1
+    fi
+    return 0
 }
 
 # 校验代理是否"真的能翻"。
@@ -3395,6 +3480,8 @@ temp_gbox() {
     fi
 
     [ $? -eq 0 ] && INFO "G-Box容器用临时镜像成功安装/更新，但下次重启仍会更新标准版镜像，可关闭重启自动更新功能，确认网络可正常更新后再打开！" || ERROR "G-Box容器安装/更新失败，程序退出！"
+
+    patch_entrypoint_noproxy "${docker_name}"
 }
 
 function temp_lgkp() {
