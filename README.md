@@ -288,6 +288,10 @@ bash -c "$(curl -fsSL https://your-mirror.example.com/install.sh)"
 
 Docker 镜像走镜像站，GitHub 文件走加速站，容器内 Java 拉 GitHub 走局域网代理——三者不要互相套用。
 
+**6. 客户端只认 2345 这个端口**
+
+Emby 的播放请求要经过 Emby2Alist（`2345`）才能被翻成 115 的 CDN 直链。直接连 `6908` 会返回 `500 ServiceUnavailable`——Emby 自己没法把 `http://` 形态的媒体源当文件流出去。主菜单第 9 项屏蔽 6908，就是为了防止客户端自动发现跳过去。内网实测：取链 0.00s，同一部片二次请求 0.004s 命中 302，1080p 拉流 3.4~4.8 MB/s；每部片第一次换链约 6 秒，属正常成本。
+
 ---
 
 ## 出处与致谢

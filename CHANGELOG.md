@@ -314,6 +314,23 @@ docker.m.daocloud.io
 
 > 注意：这一版只改了脚本里的源列表。NAS 上已有的 `daemon.json`（`registry-mirrors` 仍是 `1ms.run` / `hub.rat.dev` / `fresno.xyz` / `adysec.com` / `anzu.vip`）和 `/data/docker_mirrors.txt`（仍是前两个）要跑一次脚本或手工改才会跟上。
 
+### 播放链路实测：入口是 2345，不是 6908
+
+拿两条真实影片在内网跑了一遍完整取流，走的是客户端实际入口 `127.0.0.1:2345`（Emby2Alist 反代 6908）：
+
+| 指标 | 舞魂 1080p mp4 | 纸老虎 2160p DV/HDR mkv |
+|---|---|---|
+| `POST /Items/{id}/PlaybackInfo` | 0.00s | 0.00s |
+| `stream` → 302（首次） | 6.24s | 6.28s |
+| `stream` → 302（二次） | 0.0038s | 0.0042s |
+| 115 CDN 拉 10MB | TTFB 0.29s / 3.40 MB/s | TTFB 0.49s / 4.80 MB/s |
+
+- `DirectPlay` / `DirectStream` 均为 True，mp4 与 mkv 都直出，没有转码
+- 302 落点是 `cdnfhnfile.115cdn.net/{sha1}/{文件名}`，CDN 直链、不经局域网代理，`no_proxy` 补丁按预期生效
+- 那 6 秒是每部片子**第一次**向 115 换直链的成本，同一部第二次就是毫秒级；跟扩展名、跟 URL 写法都无关
+
+**同时确认一个容易被误解的点**：把 `stream` 请求直接打到 `6908`（Emby 本体）会稳定返回 `500` + 18 字节 `ServiceUnavailable`。原因是 Emby 无法把 `http://` 形态的 MediaSource 当本地文件往外流式输出，必须由前面的 Emby2Alist 接手，把它翻成 302 丢给 CDN。所以客户端填的服务器地址必须是 **2345**，6908 只当后端用。主菜单第 9 项「屏蔽 Emby 6908 端口」就是为了不让客户端自动发现跳过去——不屏蔽的话播放会莫名其妙地坏掉，而日志里只有一句 `ServiceUnavailable`。
+
 ### 验证
 
 `bash -n` 四个脚本全过、`py_compile` 通过、5 个脚本的 `# EOF:` 标记仍在（新版安装器的校验依赖它）。每条都有对应用例：
